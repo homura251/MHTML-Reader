@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "MhtmlLens"
+rootProject.name = "MHTML Reader"
 include(":app")

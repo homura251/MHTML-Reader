@@ -1,22 +1,9 @@
-<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <!-- Material adaptive-icon foreground source.
-       Keep all important artwork inside the central safe zone so Android can
-       crop it as a circle, rounded square, squircle, etc. -->
-  <g>
-    <!-- document -->
-    <path d="M320 214C320 181.967 345.967 156 378 156H586L724 294V732C724 764.033 698.033 790 666 790H378C345.967 790 320 764.033 320 732V214Z" fill="white"/>
-    <path d="M586 156V252C586 284.033 611.967 310 644 310H724L586 156Z" fill="#D9E2FF"/>
-
-    <!-- subtle document lines -->
-    <path d="M390 350H568" stroke="#6750A4" stroke-width="34" stroke-linecap="round"/>
-    <path d="M390 416H522" stroke="#6750A4" stroke-width="34" stroke-linecap="round"/>
-
-    <!-- globe badge -->
-    <circle cx="628" cy="618" r="142" fill="white"/>
-    <circle cx="628" cy="618" r="116" stroke="#6750A4" stroke-width="34"/>
-    <path d="M628 502C587 535 566 576 566 618C566 660 587 701 628 734" stroke="#6750A4" stroke-width="30" stroke-linecap="round"/>
-    <path d="M628 502C669 535 690 576 690 618C690 660 669 701 628 734" stroke="#6750A4" stroke-width="30" stroke-linecap="round"/>
-    <path d="M526 584C558 596 592 602 628 602C664 602 698 596 730 584" stroke="#6750A4" stroke-width="30" stroke-linecap="round"/>
-    <path d="M526 652C558 640 592 634 628 634C664 634 698 640 730 652" stroke="#6750A4" stroke-width="30" stroke-linecap="round"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="1024" height="1024">
+  <title>MHTML Reader adaptive launcher icon</title>
+  <rect width="108" height="108" rx="25" fill="#39356B"/>
+  <path d="M33,25H67Q75,25 75,33V60Q75,68 67,68H33Q25,68 25,60V33Q25,25 33,25Z" fill="#BDB4FF"/>
+  <path d="M41,36H75Q83,36 83,44V75Q83,83 75,83H41Q33,83 33,75V44Q33,36 41,36Z" fill="#F8F2FF"/>
+  <path d="M42,46H73Q75,46 75,48Q75,50 73,50H42Q40,50 40,48Q40,46 42,46Z" fill="#39356B"/>
+  <path d="M43,57H57Q60,57 60,60Q60,63 57,63H43Q40,63 40,60Q40,57 43,57ZM43,68H52Q55,68 55,71Q55,74 52,74H43Q40,74 40,71Q40,68 43,68Z" fill="#39356B"/>
+  <path d="M69,54Q70,63 79,65Q70,67 69,76Q67,67 58,65Q67,63 69,54Z" fill="#6750A4"/>
 </svg>

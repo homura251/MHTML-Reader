@@ -1,11 +1,11 @@
-# MHTML Lens — Material 3 设计规范
+# MHTML Reader — Material 3 Expressive 设计规范
 
 ## 1. 网格
 
 - 基础单位：4 dp。
 - 页面左右安全留白：20 dp（手机）；主要内容间距：12 / 16 / 20 / 24 dp。
 - 触控目标：图标按钮使用标准 Material 48 dp 交互盒。
-- 卡片：22–28 dp 圆角；文件图标容器 48 dp，内部 16 dp 圆角。
+- 卡片：摘要 36 dp 圆角；文件组外侧 28 dp、内侧 8 dp 圆角；文件图标容器 48 dp，内部 16 dp 圆角。
 - 搜索框：28 dp 圆角，形成与 M3 Search Bar 一致的胶囊轮廓。
 
 ## 2. 信息层级
@@ -28,7 +28,7 @@ Reader：
 - Android 12+：`dynamicLightColorScheme` / `dynamicDarkColorScheme`。
 - 低版本：提供完整 light/dark fallback tonal palette。
 - 高强调动作使用 `primary` / `primaryContainer`。
-- 文件列表使用 `surfaceContainerLow`，避免卡片阴影堆叠。
+- 文件列表分组、稳定 key 和 animateItem，使用 `surfaceContainerLow`，避免卡片阴影堆叠。
 - 无后缀与普通 MHTML 用不同 tonal container，但不使用警告红色，因为“无后缀”不是错误。
 
 ## 4. 字体
@@ -43,10 +43,10 @@ Reader：
 
 ## 5. 动效与微交互
 
-- Library → Reader：220 ms fade + 0.985→1 scale，返回 160 ms；避免夸张的全屏位移。
-- 扫描：Hero 内嵌 LinearProgressIndicator；不会弹阻塞式 loading dialog。
+- Library → Reader：使用 `MotionScheme.expressive()` 的空间和效果动画，轻微缩放和淡入淡出；不强制固定时长。
+- 扫描：Hero 内嵌 LinearWavyProgressIndicator；不会弹阻塞式 loading dialog。
 - Search：AnimatedVisibility 展开/收起；WebView 使用原生 find listener 返回“当前/总数”。
-- Press：Material 组件原生 ripple；Android 12+ 自动获得平台 sparkle ripple。
+- Press：Material 组件原生 ripple；主按钮使用 ButtonDefaults.shapes() 变形，筛选使用 FilledTonalToggleButton。
 - Scroll：Compose LazyColumn 保留系统 stretch overscroll。
 - 错误与外链：Snackbar，不打断页面；外链需要用户显式点击“浏览器打开”。
 
@@ -57,3 +57,9 @@ Reader：
 - 变更编码是可逆的即时设置，不修改源文件。
 - 扫描只读取，不重命名、不移动 Chrome 下载文件。
 - 自动扫描的高权限在首屏解释用途，单文件模式可以绕开该权限。
+
+## 7. 品牌
+
+- 面向用户的名称统一为 MHTML Reader；包名保留不变。
+- 自适应矢量图标使用叠放浏览器页面与四角光芒，靛紫背景；Android 13+ 使用带透明镂空的 monochrome 层。
+- 阅读设置使用可滚动单选组，保留原来的脚本开关与安全说明。
