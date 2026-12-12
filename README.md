@@ -1,4 +1,4 @@
-# MHTML Lens
+# MHTML Reader
 
 [![Android CI](https://github.com/homura251/MHTML-Reader/actions/workflows/android-ci.yml/badge.svg)](https://github.com/homura251/MHTML-Reader/actions/workflows/android-ci.yml)
 
@@ -14,7 +14,7 @@
 - **编码人工覆盖**：UTF-8、GB18030/GBK、Big5、Shift_JIS、EUC-KR、Windows-1252。
 - **完整离线资源**：HTML/CSS/图片等通过 `Content-Location` / `Content-ID` 映射给 WebView，不需要把源文件重命名成 `.mhtml`。
 - **默认安全**：应用不声明 `INTERNET` 权限；WebView 禁止 file/content 访问；JavaScript 默认关闭；未包含在存档中的 HTTP/HTTPS 请求返回离线 404；主页面的 file/content/intent/自定义协议跳转也会被拦截。
-- **Material Design 3 / Material You**：Android 12+ 使用系统动态色；包含明暗主题、原生 ripple/overscroll、M3 container color roles、圆角层级、页内搜索与底部设置 sheet。
+- **Material 3 Expressive / Material You**：Android 12+ 使用系统动态色；包含明暗主题、原生 ripple/overscroll、M3 container color roles、圆角层级、页内搜索与底部设置 sheet。采用官方 MaterialExpressiveTheme、弹性动效、变形按钮、分组文件列表、波浪进度和变形加载指示器。
 
 ## 已用真实 Chrome MHTML 验证编码
 
@@ -48,23 +48,29 @@ app/src/main/java/com/example/mhtmllens/
     └── Theme.kt               # Material You 动态色与 Typography
 ```
 
+## 应用标识
+
+![MHTML Reader icon](design/app-icon.svg)
+
+桌面名称、应用内标题、文档与发布命名统一为 MHTML Reader。保留原 applicationId `com.example.mhtmllens`，确保同签名升级时继续使用已有数据。启动图标为自适应矢量资源，Android 13+ 支持系统主题图标；无需在 CI 还原位图。
+
 ## 构建
 
 建议环境：
 
 - Android Studio 2026.x
 - JDK 17 或更高
-- Android SDK 36
-- Android Gradle Plugin 9.2.0
-- Gradle 9.4.1
+- Android SDK 37.1
+- Android Gradle Plugin 9.3.3
+- Gradle 9.5.0
 - Kotlin 2.2.10
-- Compose BOM 2026.06.00
-- Material 3 1.4.0
+- Compose BOM 2026.12.00
+- Material 3 1.5.0
 
-仓库包含 `gradle-wrapper.properties`，但当前没有提交 Gradle wrapper JAR。GitHub Actions 使用 `gradle/actions/setup-gradle` 固定安装 Gradle 9.4.1，因此 CI 不依赖 wrapper；本地可直接用 Android Studio，或者安装 Gradle 后运行：
+仓库包含 `gradle-wrapper.properties`，但当前没有提交 Gradle wrapper JAR。GitHub Actions 使用 `gradle/actions/setup-gradle` 固定安装 Gradle 9.5.0，因此 CI 不依赖 wrapper；本地可直接用 Android Studio，或者安装 Gradle 后运行：
 
 ```bash
-gradle wrapper --gradle-version 9.4.1
+gradle wrapper --gradle-version 9.5.0
 ./gradlew assembleDebug
 ```
 
@@ -76,7 +82,7 @@ app/build/outputs/apk/debug/app-debug.apk
 
 ## GitHub Actions
 
-`.github/workflows/android-ci.yml` 会在 `main` 分支 Push、Pull Request 和手动触发时运行：安装 JDK 17、Gradle 9.4.1、Android SDK 36，执行 `:app:testDebugUnitTest` 和 `:app:assembleDebug`，并把 debug APK 作为 Actions Artifact 保存 14 天。
+`.github/workflows/android-ci.yml` 会在 `main` 分支 Push、Pull Request 和手动触发时运行：安装 JDK 17、Gradle 9.5.0、Android SDK 37.1，执行 `:app:testDebugUnitTest` 和 `:app:assembleDebug`，并把 debug APK 作为 Actions Artifact 保存 14 天。
 
 单元测试包含无后缀 Blink MHTML 内容识别，以及 quoted-printable UTF-8 中文防 mojibake 回归测试。
 
