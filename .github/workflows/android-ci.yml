@@ -49,23 +49,68 @@ jobs:
           "$SDKMANAGER" "platforms;android-37.1" "build-tools;36.0.0"
 
 
-      - name: Unit tests and debug build
-        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug
+      - name: Unit tests and optimized release build
+        shell: bash
+        env:
+          MHTML_SIGNING_KEYSTORE_BASE64: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.MHTML_SIGNING_KEYSTORE_BASE64 || '' }}
+          MHTML_SIGNING_STORE_PASSWORD: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.MHTML_SIGNING_STORE_PASSWORD || '' }}
+          MHTML_SIGNING_KEY_ALIAS: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.MHTML_SIGNING_KEY_ALIAS || '' }}
+          MHTML_SIGNING_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.MHTML_SIGNING_KEY_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$MHTML_SIGNING_KEYSTORE_BASE64" ]]; then
+            : "${MHTML_SIGNING_STORE_PASSWORD:?Missing signing store password}"
+            : "${MHTML_SIGNING_KEY_ALIAS:?Missing signing key alias}"
+            : "${MHTML_SIGNING_KEY_PASSWORD:?Missing signing key password}"
+            export MHTML_SIGNING_KEYSTORE="$RUNNER_TEMP/mhtml-release.keystore"
+            umask 077
+            printf '%s' "$MHTML_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$MHTML_SIGNING_KEYSTORE"
+            trap 'rm -f "$MHTML_SIGNING_KEYSTORE"' EXIT
+            echo "MHTML_SIGNING_MODE=Configured private signing key" >> "$GITHUB_ENV"
+          else
+            echo "MHTML_SIGNING_MODE=Debug signing (pre-release; upgrade compatibility not guaranteed)" >> "$GITHUB_ENV"
+          fi
+          unset MHTML_SIGNING_KEYSTORE_BASE64
+          gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleDebug :app:assembleRelease
 
-      - name: Upload debug APK artifact
+      - name: Verify signed APK and measure size
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$DEBUG_APK"
+          test -s "$RELEASE_APK"
+          test -s app/build/outputs/mapping/release/mapping.txt
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RELEASE_APK"
+          python3 tools/apk_size_report.py "$DEBUG_APK" "$RELEASE_APK" | tee apk-size-report.md
+          printf '\nSigning: %s\n' "$MHTML_SIGNING_MODE" >> apk-size-report.md
+          cat apk-size-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload optimized APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MHTML-Reader-debug-${{ github.sha }}
-          path: app/build/outputs/apk/debug/*.apk
+          name: MHTML-Reader-release-${{ github.sha }}
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload R8 mapping and size report
+        uses: actions/upload-artifact@v4
+        with:
+          name: MHTML-Reader-r8-report-${{ github.sha }}
+          path: |
+            apk-size-report.md
+            app/build/outputs/mapping/release/
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Prepare pre-release APK
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         shell: bash
         run: |
           set -euo pipefail
-          APK="$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          APK="app/build/outputs/apk/release/app-release.apk"
           test -f "$APK"
           SHORT_SHA="${GITHUB_SHA::7}"
           RELEASE_APK="MHTML-Reader-pre-${GITHUB_RUN_NUMBER}-${SHORT_SHA}.apk"
@@ -81,16 +126,18 @@ jobs:
         run: |
           set -euo pipefail
           TITLE="MHTML Reader Pre-release #${GITHUB_RUN_NUMBER}"
-          NOTES="Automated pre-release from main.
+          NOTES="Optimized R8 release from main.
 
           Commit: ${GITHUB_SHA}
-          Actions run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          Actions run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          $(cat apk-size-report.md)"
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "$RELEASE_APK" --clobber
+            gh release upload "$RELEASE_TAG" "$RELEASE_APK" apk-size-report.md --clobber
             gh release edit "$RELEASE_TAG" --title "$TITLE" --prerelease --notes "$NOTES"
           else
-            gh release create "$RELEASE_TAG" "$RELEASE_APK" \
+            gh release create "$RELEASE_TAG" "$RELEASE_APK" apk-size-report.md \
               --target "$GITHUB_SHA" \
               --title "$TITLE" \
               --notes "$NOTES" \

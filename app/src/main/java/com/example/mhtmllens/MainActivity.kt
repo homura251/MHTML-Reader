@@ -45,22 +45,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.OpenInBrowser
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -103,6 +87,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -258,7 +243,7 @@ private fun LibraryScreen(
             if (!ui.isScanning) {
                 MediumExtendedFloatingActionButton(
                     onClick = if (ui.permissionRequired) onRequestAllFiles else onScan,
-                    icon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                    icon = { Icon(painterResource(R.drawable.ic_material_refresh), contentDescription = null) },
                     text = { Text("扫描") }
                 )
             }
@@ -317,11 +302,11 @@ private fun LibraryScreen(
                         onValueChange = { query = it },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
-                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        leadingIcon = { Icon(painterResource(R.drawable.ic_material_search), contentDescription = null) },
                         trailingIcon = {
                             AnimatedVisibility(query.isNotEmpty()) {
                                 IconButton(onClick = { query = "" }) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "清空搜索")
+                                    Icon(painterResource(R.drawable.ic_material_close), contentDescription = "清空搜索")
                                 }
                             }
                         },
@@ -412,7 +397,7 @@ private fun SummaryCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        Icons.Rounded.Description,
+                        painterResource(R.drawable.ic_material_description),
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimary
                     )
@@ -450,7 +435,7 @@ private fun SummaryCard(
                     Button(onClick = onRequestAllFiles, shapes = ButtonDefaults.shapes()) { Text("授权并扫描") }
                 } else {
                     Button(onClick = onScan, enabled = !scanning, shapes = ButtonDefaults.shapes()) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(painterResource(R.drawable.ic_material_refresh), contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(if (scanning) "正在扫描" else "扫描 Downloads")
                     }
@@ -460,7 +445,7 @@ private fun SummaryCard(
 
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                 TextButton(onClick = onPickFolder) {
-                    Icon(Icons.Rounded.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(painterResource(R.drawable.ic_material_folder), contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("选择文件夹扫描")
                 }
@@ -497,7 +482,7 @@ private fun ArchiveRow(modifier: Modifier, shape: Shape, item: ArchiveItem, load
                     LoadingIndicator(modifier = Modifier.size(32.dp))
                 } else {
                     Icon(
-                        Icons.Rounded.Description,
+                        painterResource(R.drawable.ic_material_description),
                         contentDescription = null,
                         tint = if (item.hasExtension) MaterialTheme.colorScheme.onSecondaryContainer
                             else MaterialTheme.colorScheme.onTertiaryContainer
@@ -564,7 +549,7 @@ private fun EmptyLibrary(hasAny: Boolean, onPickFile: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Icon(
-            if (hasAny) Icons.Rounded.Search else Icons.Rounded.Folder,
+            if (hasAny) painterResource(R.drawable.ic_material_search) else painterResource(R.drawable.ic_material_folder),
             contentDescription = null,
             modifier = Modifier.size(42.dp),
             tint = MaterialTheme.colorScheme.onSurfaceVariant
@@ -626,7 +611,7 @@ private fun ReaderScreen(
                 CenterAlignedTopAppBar(
                     navigationIcon = {
                         IconButton(onClick = onBack) {
-                            Icon(Icons.Rounded.ArrowBack, contentDescription = "返回")
+                            Icon(painterResource(R.drawable.ic_material_arrow_back), contentDescription = "返回")
                         }
                     },
                     title = {
@@ -654,10 +639,10 @@ private fun ReaderScreen(
                                 if (!it) searchQuery = ""
                             }
                         ) {
-                            Icon(Icons.Rounded.Search, contentDescription = "页内搜索")
+                            Icon(painterResource(R.drawable.ic_material_search), contentDescription = "页内搜索")
                         }
                         FilledTonalIconButton(onClick = { showSettings = true }) {
-                            Icon(Icons.Rounded.Settings, contentDescription = "阅读设置")
+                            Icon(painterResource(R.drawable.ic_material_settings), contentDescription = "阅读设置")
                         }
                     }
                 )
@@ -746,7 +731,7 @@ private fun PageSearchBar(
             modifier = Modifier.weight(1f),
             singleLine = true,
             placeholder = { Text("在页面中查找") },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            leadingIcon = { Icon(painterResource(R.drawable.ic_material_search), contentDescription = null) },
             supportingText = if (query.isNotEmpty()) {
                 { Text(if (total > 0) "$active / $total" else "没有匹配") }
             } else null,
@@ -755,13 +740,13 @@ private fun PageSearchBar(
             shape = RoundedCornerShape(20.dp)
         )
         IconButton(onClick = onPrevious, enabled = query.isNotBlank()) {
-            Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "上一个")
+            Icon(painterResource(R.drawable.ic_material_keyboard_arrow_up), contentDescription = "上一个")
         }
         IconButton(onClick = onNext, enabled = query.isNotBlank()) {
-            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "下一个")
+            Icon(painterResource(R.drawable.ic_material_keyboard_arrow_down), contentDescription = "下一个")
         }
         IconButton(onClick = onClose) {
-            Icon(Icons.Rounded.Close, contentDescription = "关闭")
+            Icon(painterResource(R.drawable.ic_material_close), contentDescription = "关闭")
         }
     }
 }
@@ -782,7 +767,7 @@ private fun ReaderStatusBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+        Icon(painterResource(R.drawable.ic_material_lock), contentDescription = null, modifier = Modifier.size(16.dp))
         Text(
             "离线",
             style = MaterialTheme.typography.labelMedium,
@@ -792,12 +777,12 @@ private fun ReaderStatusBar(
         AssistChip(
             onClick = onSettings,
             label = { Text((if (auto) "自动 · " else "") + charset.uppercase(Locale.ROOT)) },
-            leadingIcon = { Icon(Icons.Rounded.TextFields, contentDescription = null, modifier = Modifier.size(16.dp)) }
+            leadingIcon = { Icon(painterResource(R.drawable.ic_material_text_fields), contentDescription = null, modifier = Modifier.size(16.dp)) }
         )
         AssistChip(
             onClick = onSettings,
             label = { Text(if (scriptsEnabled) "脚本开" else "脚本关") },
-            leadingIcon = { Icon(Icons.Rounded.Code, contentDescription = null, modifier = Modifier.size(16.dp)) }
+            leadingIcon = { Icon(painterResource(R.drawable.ic_material_code), contentDescription = null, modifier = Modifier.size(16.dp)) }
         )
     }
 }
@@ -859,7 +844,7 @@ private fun ReaderSettingsSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        if (selected) Icons.Rounded.Check else Icons.Rounded.Language,
+                        if (selected) painterResource(R.drawable.ic_material_check) else painterResource(R.drawable.ic_material_language),
                         contentDescription = null,
                         tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                     )

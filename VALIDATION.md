@@ -35,3 +35,7 @@ The test explicitly checks that the decoded root HTML contains `你好！看起�
 ## Build validation boundary
 
 The parser core was compiled and executed with `kotlinc` in the generation environment. A full Android APK build was not run because this environment does not include an Android SDK or a Gradle installation/wrapper binary. The project pins AGP/Gradle/Compose versions in its build files so Android Studio can resolve and build it in a normal Android development environment.
+
+## R8 release validation
+
+CI tests both variants, builds debug and optimized release, requires the R8 mapping, verifies the APK signature, and compares actual file sizes against pre-60. Device-level smoke/regression tests remain recommended; JVM tests alone do not prove optimized APK runtime compatibility.

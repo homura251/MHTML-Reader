@@ -82,7 +82,7 @@ app/build/outputs/apk/debug/app-debug.apk
 
 ## GitHub Actions
 
-`.github/workflows/android-ci.yml` 会在 `main` 分支 Push、Pull Request 和手动触发时运行：安装 JDK 17、Gradle 9.5.0、Android SDK 37.1，执行 `:app:testDebugUnitTest` 和 `:app:assembleDebug`，并把 debug APK 作为 Actions Artifact 保存 14 天。
+`.github/workflows/android-ci.yml` 会在 `main` 分支 Push、Pull Request 和手动触发时运行：安装 JDK 17、Gradle 9.5.0、Android SDK 37.1，执行 Debug / Release 单元测试和构建，验证 APK 签名、R8 mapping 与实测体积，只发布优化后的 Release APK。
 
 单元测试包含无后缀 Blink MHTML 内容识别，以及 quoted-printable UTF-8 中文防 mojibake 回归测试。
 
@@ -107,3 +107,16 @@ Android 11+ 明确禁止通过 `ACTION_OPEN_DOCUMENT_TREE` 授权整个 `Downloa
 ## 安全取舍
 
 离线存档属于不可信输入，所以默认关闭 JavaScript，而且不提供 `addJavascriptInterface`。如果用户手动开启脚本，外部网络请求仍由 `WebViewClient` 拦截；应用本身也没有 INTERNET 权限。这样能兼顾多数 Chrome 静态快照和本地浏览安全。
+
+## Release 瘦身与签名
+
+AGP 9.3 的 `optimization { enable = true }` 开启 R8 Full Mode、代码优化与混淆、优化型资源压缩及默认 keep 规则。只保留 14 个实际使用的 Material Rounded 矢量图标（许可见 `licenses/`）；不限制语言或 ABI，不修改解析器、扫描器、索引或 WebView。
+
+```bash
+gradle :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleDebug :app:assembleRelease
+python3 tools/apk_size_report.py app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release.apk
+```
+
+CI 与历史 pre-60（20,082,871 bytes）及本次 Debug APK 比较实测体积，发布 APK 和体积报告，另存 R8 mapping。
+
+默认使用 Debug 签名生成可侧载的 Release 预发布包。不同 CI 运行的 debug keystore 不保证一致，覆盖升级取决于证书是否相同。稳定签名可在 GitHub Actions Secrets 中配置 `MHTML_SIGNING_KEYSTORE_BASE64`、`MHTML_SIGNING_STORE_PASSWORD`、`MHTML_SIGNING_KEY_ALIAS`、`MHTML_SIGNING_KEY_PASSWORD`，仅 main 使用签名 secrets。本地构建使用 `MHTML_SIGNING_KEYSTORE` 指向私有 keystore，并提供后三个环境变量。不要提交私钥或密码。签名不一致时，请先备份数据，勿直接卸载旧版。
