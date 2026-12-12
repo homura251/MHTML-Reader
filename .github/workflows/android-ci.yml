@@ -71,7 +71,7 @@ jobs:
             echo "MHTML_SIGNING_MODE=Debug signing (pre-release; upgrade compatibility not guaranteed)" >> "$GITHUB_ENV"
           fi
           unset MHTML_SIGNING_KEYSTORE_BASE64
-          gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleDebug :app:assembleRelease
+          gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
 
       - name: Verify signed APK and measure size
         shell: bash

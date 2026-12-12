@@ -82,7 +82,7 @@ app/build/outputs/apk/debug/app-debug.apk
 
 ## GitHub Actions
 
-`.github/workflows/android-ci.yml` 会在 `main` 分支 Push、Pull Request 和手动触发时运行：安装 JDK 17、Gradle 9.5.0、Android SDK 37.1，执行 Debug / Release 单元测试和构建，验证 APK 签名、R8 mapping 与实测体积，只发布优化后的 Release APK。
+`.github/workflows/android-ci.yml` 会在 `main` 分支 Push、Pull Request 和手动触发时运行：安装 JDK 17、Gradle 9.5.0、Android SDK 37.1，执行 Debug 单元测试及 Debug / Release 构建，验证 APK 签名、R8 mapping 与实测体积，只发布优化后的 Release APK。
 
 单元测试包含无后缀 Blink MHTML 内容识别，以及 quoted-printable UTF-8 中文防 mojibake 回归测试。
 
@@ -113,7 +113,7 @@ Android 11+ 明确禁止通过 `ACTION_OPEN_DOCUMENT_TREE` 授权整个 `Downloa
 AGP 9.3 的 `optimization { enable = true }` 开启 R8 Full Mode、代码优化与混淆、优化型资源压缩及默认 keep 规则。只保留 14 个实际使用的 Material Rounded 矢量图标（许可见 `licenses/`）；不限制语言或 ABI，不修改解析器、扫描器、索引或 WebView。
 
 ```bash
-gradle :app:testDebugUnitTest :app:testReleaseUnitTest :app:assembleDebug :app:assembleRelease
+gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
 python3 tools/apk_size_report.py app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/release/app-release.apk
 ```
 

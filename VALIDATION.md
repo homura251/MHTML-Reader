@@ -38,4 +38,4 @@ The parser core was compiled and executed with `kotlinc` in the generation envir
 
 ## R8 release validation
 
-CI tests both variants, builds debug and optimized release, requires the R8 mapping, verifies the APK signature, and compares actual file sizes against pre-60. Device-level smoke/regression tests remain recommended; JVM tests alone do not prove optimized APK runtime compatibility.
+CI runs the existing debug JVM unit tests, builds debug and optimized release, requires the R8 mapping, verifies the APK signature, and compares actual file sizes against pre-60. AGP does not expose testReleaseUnitTest for this optimized release variant. Device-level smoke/regression tests remain recommended; JVM tests alone do not prove optimized APK runtime compatibility.
