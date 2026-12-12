@@ -52,7 +52,7 @@ app/src/main/java/com/example/mhtmllens/
 
 ![MHTML Reader icon](design/app-icon.svg)
 
-桌面名称、应用内标题、文档与发布命名统一为 MHTML Reader。保留原 applicationId `com.example.mhtmllens`，确保同签名升级时继续使用已有数据。启动图标为自适应矢量资源，Android 13+ 支持系统主题图标；无需在 CI 还原位图。
+桌面名称、应用内标题、文档与发布命名统一为 MHTML Reader。保留原 applicationId `com.example.mhtmllens`，确保同签名升级时继续使用已有数据。启动图标使用 108×108 dp 自适应图层，彩色前景和 Android 13+ 主题图标共用居中的 66 dp 圆形安全区；背景保持铺满。CI 会检查普通、圆形和主题图标资源。
 
 ## 构建
 

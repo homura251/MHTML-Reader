@@ -24,6 +24,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Check adaptive launcher icon safe zone
+        run: python3 tools/check_launcher_safe_zone.py
+
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
