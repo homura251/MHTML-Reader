@@ -49,23 +49,86 @@ jobs:
           "$SDKMANAGER" "platforms;android-37.1" "build-tools;36.0.0"
 
 
-      - name: Unit tests and debug build
-        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug
+      - name: Unit tests and optimized release build
+        shell: bash
+        env:
+          MHTML_SIGNING_KEYSTORE_BASE64: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.MHTML_SIGNING_KEYSTORE_BASE64 || '' }}
+          MHTML_SIGNING_STORE_PASSWORD: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.MHTML_SIGNING_STORE_PASSWORD || '' }}
+          MHTML_SIGNING_KEY_ALIAS: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.MHTML_SIGNING_KEY_ALIAS || '' }}
+          MHTML_SIGNING_KEY_PASSWORD: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.MHTML_SIGNING_KEY_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$MHTML_SIGNING_KEYSTORE_BASE64" ]]; then
+            : "${MHTML_SIGNING_STORE_PASSWORD:?Missing signing store password}"
+            : "${MHTML_SIGNING_KEY_ALIAS:?Missing signing key alias}"
+            : "${MHTML_SIGNING_KEY_PASSWORD:?Missing signing key password}"
+            export MHTML_SIGNING_KEYSTORE="$RUNNER_TEMP/mhtml-release.keystore"
+            umask 077
+            printf '%s' "$MHTML_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$MHTML_SIGNING_KEYSTORE"
+            trap 'rm -f "$MHTML_SIGNING_KEYSTORE"' EXIT
+            echo "MHTML_SIGNING_MODE=Configured private signing key" >> "$GITHUB_ENV"
+          else
+            echo "MHTML_SIGNING_MODE=Debug signing (pre-release; upgrade compatibility not guaranteed)" >> "$GITHUB_ENV"
+          fi
+          unset MHTML_SIGNING_KEYSTORE_BASE64
+          gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
 
-      - name: Upload debug APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: MHTML-Reader-debug-${{ github.sha }}
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Prepare pre-release APK
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      - name: Verify signed APK and measure size
         shell: bash
         run: |
           set -euo pipefail
-          APK="$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$DEBUG_APK"
+          test -s "$RELEASE_APK"
+          test -s app/build/outputs/mapping/release/mapping.txt
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$RELEASE_APK"
+          python3 tools/apk_size_report.py "$DEBUG_APK" "$RELEASE_APK" | tee apk-size-report.md
+          printf '\nSigning: %s\n' "$MHTML_SIGNING_MODE" >> apk-size-report.md
+          cat apk-size-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload optimized APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MHTML-Reader-release-${{ github.sha }}
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload R8 mapping and size report
+        uses: actions/upload-artifact@v4
+        with:
+          name: MHTML-Reader-r8-report-${{ github.sha }}
+          path: |
+            apk-size-report.md
+            app/build/outputs/mapping/release/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Confirm signer before publishing an upgrade
+        id: release-signing
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          EXPECTED_RELEASE_CERT: ${{ vars.MHTML_RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          expected="$(printf '%s' "$EXPECTED_RELEASE_CERT" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]:')"
+          actual="$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk \
+            | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p' | tr '[:upper:]' '[:lower:]')"
+          if [[ "$MHTML_SIGNING_MODE" == "Configured private signing key" && "$expected" =~ ^[0-9a-f]{64}$ && "$actual" == "$expected" ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No verified matching release signer. The optimized APK is still available as a CI artifact; no GitHub Release will be published."
+          fi
+
+      - name: Prepare pre-release APK
+        if: steps.release-signing.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release.apk"
           test -f "$APK"
           SHORT_SHA="${GITHUB_SHA::7}"
           RELEASE_APK="MHTML-Reader-pre-${GITHUB_RUN_NUMBER}-${SHORT_SHA}.apk"
@@ -74,25 +137,70 @@ jobs:
           echo "RELEASE_TAG=pre-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
 
       - name: Publish GitHub pre-release
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: steps.release-signing.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           TITLE="MHTML Reader Pre-release #${GITHUB_RUN_NUMBER}"
-          NOTES="Automated pre-release from main.
+          NOTES="Optimized R8 release from main.
 
           Commit: ${GITHUB_SHA}
-          Actions run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          Actions run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          $(cat apk-size-report.md)"
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "$RELEASE_APK" --clobber
+            gh release upload "$RELEASE_TAG" "$RELEASE_APK" apk-size-report.md --clobber
             gh release edit "$RELEASE_TAG" --title "$TITLE" --prerelease --notes "$NOTES"
           else
-            gh release create "$RELEASE_TAG" "$RELEASE_APK" \
+            gh release create "$RELEASE_TAG" "$RELEASE_APK" apk-size-report.md \
               --target "$GITHUB_SHA" \
               --title "$TITLE" \
               --notes "$NOTES" \
               --prerelease
           fi
+
+  optimized-apk-smoke:
+    name: Optimized APK smoke on Android 35
+    if: github.event_name == 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          name: MHTML-Reader-release-${{ github.sha }}
+          path: downloaded-optimized-apk
+      - name: Enable KVM for the disposable emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Boot Android and exercise the exact optimized APK
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_2
+          disk-size: 2048M
+          disable-animations: true
+          script: bash .github/scripts/smoke-optimized-apk.sh downloaded-optimized-apk
+      - name: Upload screenshots and smoke diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MHTML-Reader-optimized-apk-smoke
+          path: device-smoke-report/
+          if-no-files-found: ignore
+          retention-days: 14

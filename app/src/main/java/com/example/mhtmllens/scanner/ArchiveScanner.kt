@@ -4,7 +4,10 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import androidx.documentfile.provider.DocumentFile
+import com.example.mhtmllens.mhtml.ArchiveSignature
 import com.example.mhtmllens.mhtml.MhtmlParser
 import com.example.mhtmllens.model.ArchiveAccess
 import com.example.mhtmllens.model.ArchiveFormat
@@ -12,68 +15,165 @@ import com.example.mhtmllens.model.ArchiveItem
 import com.example.mhtmllens.storage.ArchiveIndexSnapshot
 import com.example.mhtmllens.storage.FileFingerprint
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.util.Locale
 
 class ArchiveScanner(private val context: Context) {
+    private val resolver get() = context.contentResolver
 
     data class ScanResult(
         val items: List<ArchiveItem>,
         val filesChecked: Int,
         val fingerprints: Map<String, FileFingerprint> = emptyMap(),
-        val permissionRequired: Boolean = false
+        val permissionRequired: Boolean = false,
+        val treeFiles: Set<String> = emptySet()
     )
 
-    suspend fun scanDownloads(previous: ArchiveIndexSnapshot = ArchiveIndexSnapshot()): ScanResult =
-        withContext(Dispatchers.IO) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-                return@withContext ScanResult(
-                    items = previous.archives,
-                    filesChecked = 0,
-                    fingerprints = previous.fingerprints,
-                    permissionRequired = true
-                )
-            }
-            val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            scanFiles(downloads, previous)
+    suspend fun scanDownloads(
+        previous: ArchiveIndexSnapshot = ArchiveIndexSnapshot(),
+        onProgress: (Int) -> Unit = {}
+    ): ScanResult = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            return@withContext ScanResult(
+                items = previous.archives,
+                filesChecked = 0,
+                fingerprints = previous.fingerprints,
+                permissionRequired = true
+            )
         }
 
-    suspend fun scanTree(treeUri: Uri): ScanResult = withContext(Dispatchers.IO) {
-        val root = DocumentFile.fromTreeUri(context, treeUri)
-            ?: return@withContext ScanResult(emptyList(), 0)
-        val found = mutableListOf<ArchiveItem>()
-        var checked = 0
-        fun visit(node: DocumentFile, depth: Int) {
-            if (depth > 16) return
-            if (node.isDirectory) {
-                node.listFiles().forEach { visit(it, depth + 1) }
-            } else if (node.isFile) {
-                checked++
-                inspectContent(node.uri, node.name ?: "Offline document", node.length(), node.lastModified())
-                    ?.let(found::add)
-            }
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        if (!downloads.exists() || !downloads.canRead()) {
+            return@withContext ScanResult(previous.archives, 0, previous.fingerprints)
         }
-        visit(root, 0)
-        ScanResult(found.sortedByDescending { it.modifiedMillis }, checked)
+        val pass = ScanPass(previous, onProgress)
+        // Keep SAF fingerprints; this scan owns only absolute filesystem paths.
+        val fingerprints = previous.fingerprints.filterKeys { it.startsWith(CONTENT_PREFIX) }.toMutableMap()
+        downloads.walkTopDown()
+            .maxDepth(MAX_DEPTH)
+            .onEnter { dir -> !dir.name.startsWith('.') }
+            .filter { it.isFile }
+            .forEach { file ->
+                ensureActive()
+                val path = file.absolutePath
+                val stamp = FileFingerprint(path, file.length(), file.lastModified(), file.name)
+                pass.check(
+                    stamp = stamp,
+                    itemId = "file:$path",
+                    name = file.name,
+                    access = ArchiveAccess.FILE,
+                    locator = path,
+                    fingerprints = fingerprints,
+                    open = { FileInputStream(file) }
+                )
+            }
+
+        ScanResult(
+            items = (pass.found + previous.archives.filter { it.access == ArchiveAccess.CONTENT })
+                .distinctBy { it.id }.sortedByDescending { it.modifiedMillis },
+            filesChecked = pass.checked,
+            fingerprints = fingerprints
+        )
+    }
+
+    suspend fun scanTree(
+        treeUri: Uri,
+        previous: ArchiveIndexSnapshot = ArchiveIndexSnapshot(),
+        onProgress: (Int) -> Unit = {}
+    ): ScanResult = withContext(Dispatchers.IO) {
+        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+        val pass = ScanPass(previous, onProgress)
+        val files = mutableSetOf<String>()
+        val visitedDirectories = mutableSetOf<String>()
+        val staleTreeFiles = previous.treeFiles[treeUri.toString()].orEmpty()
+        val fingerprints = previous.fingerprints.filterKeys { it !in staleTreeFiles }.toMutableMap()
+
+        fun visit(documentId: String, depth: Int) {
+            ensureActive()
+            if (depth >= MAX_DEPTH || !visitedDirectories.add(documentId)) return
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
+            // Get metadata once per directory instead of per-row DocumentFile binder calls.
+            val folders = mutableListOf<String>()
+            val candidates = mutableListOf<TreeCandidate>()
+            val cursor = resolver.query(children, CHILD_COLUMNS, null, null, null)
+                ?: throw IOException("无法读取文件夹")
+            cursor.use {
+                val idColumn = it.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
+                val mimeColumn = it.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
+                val nameColumn = it.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)
+                val sizeColumn = it.getColumnIndex(Document.COLUMN_SIZE)
+                val modifiedColumn = it.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
+                while (it.moveToNext()) {
+                    ensureActive()
+                    val childId = it.getString(idColumn) ?: continue
+                    val name = it.getString(nameColumn) ?: "Offline document"
+                    if (it.getString(mimeColumn) == Document.MIME_TYPE_DIR) {
+                        folders += childId
+                    } else {
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                        val key = "$CONTENT_PREFIX$uri"
+                        if (!files.add(key)) continue
+                        val stamp = FileFingerprint(
+                            key,
+                            if (sizeColumn >= 0 && !it.isNull(sizeColumn)) it.getLong(sizeColumn) else -1L,
+                            if (modifiedColumn >= 0 && !it.isNull(modifiedColumn)) it.getLong(modifiedColumn) else 0L,
+                            name
+                        )
+                        candidates += TreeCandidate(uri, stamp)
+                    }
+                }
+            }
+            // Open streams after closing the provider cursor (important for
+            // providers that serialize queries, reads, and cursor windows).
+            candidates.forEach { (uri, stamp) ->
+                ensureActive()
+                pass.check(
+                    stamp = stamp,
+                    itemId = stamp.path,
+                    name = stamp.displayName,
+                    access = ArchiveAccess.CONTENT,
+                    locator = uri.toString(),
+                    fingerprints = fingerprints,
+                    open = { resolver.openInputStream(uri) ?: throw IOException("无法读取文件") }
+                )
+            }
+            folders.forEach { visit(it, depth + 1) }
+        }
+
+        visit(rootId, 0)
+        ScanResult(pass.found.sortedByDescending { it.modifiedMillis }, pass.checked, fingerprints, treeFiles = files)
     }
 
     suspend fun inspectUri(uri: Uri): ArchiveItem? = withContext(Dispatchers.IO) {
         val doc = DocumentFile.fromSingleUri(context, uri)
-        inspectContent(
-            uri = uri,
+        inspect(
             name = doc?.name ?: "Offline document",
-            size = doc?.length() ?: 0L,
-            modified = doc?.lastModified() ?: System.currentTimeMillis()
+            locator = uri.toString(),
+            access = ArchiveAccess.CONTENT,
+            id = "$CONTENT_PREFIX$uri",
+            size = doc?.length()?.takeIf { it > 0L } ?: -1L,
+            modified = doc?.lastModified()?.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            open = { resolver.openInputStream(uri) ?: throw IOException("无法读取文件") }
         )
     }
 
-    fun open(item: ArchiveItem): InputStream? = when (item.access) {
-        ArchiveAccess.FILE -> runCatching { FileInputStream(item.file) }.getOrNull()
-        ArchiveAccess.CONTENT -> runCatching { context.contentResolver.openInputStream(item.uri) }.getOrNull()
+    suspend fun verify(item: ArchiveItem): Boolean = withContext(Dispatchers.IO) {
+        val input = open(item) ?: throw IOException("无法读取文件")
+        input.use { stream ->
+            val prefix = ArchiveSignature.readCandidate(stream) ?: return@use false
+            detectFormat(prefix, item.displayName) == item.format
+        }
+    }
+
+    private fun open(item: ArchiveItem): InputStream? = when (item.access) {
+        ArchiveAccess.FILE -> FileInputStream(item.file)
+        ArchiveAccess.CONTENT -> resolver.openInputStream(item.uri)
     }
 
     fun readArchiveBytes(item: ArchiveItem): ByteArray {
@@ -95,89 +195,70 @@ class ArchiveScanner(private val context: Context) {
         }
     }
 
-    private fun scanFiles(root: File, previous: ArchiveIndexSnapshot): ScanResult {
-        if (!root.exists() || !root.canRead()) {
-            return ScanResult(previous.archives, 0, previous.fingerprints)
-        }
+    private data class TreeCandidate(val uri: Uri, val stamp: FileFingerprint)
 
-        val previousFiles = previous.archives
-            .filter { it.access == ArchiveAccess.FILE }
-            .associateBy { it.locator }
-        val preservedContent = previous.archives.filter { it.access == ArchiveAccess.CONTENT }
-        val newFingerprints = linkedMapOf<String, FileFingerprint>()
+    private inner class ScanPass(previous: ArchiveIndexSnapshot, private val onProgress: (Int) -> Unit) {
+        private val oldItems = previous.archives.associateBy { it.id }
+        private val oldFingerprints = previous.fingerprints
         val found = mutableListOf<ArchiveItem>()
         var checked = 0
+            private set
 
-        root.walkTopDown()
-            .maxDepth(16)
-            .onEnter { dir -> !dir.name.startsWith('.') }
-            .filter { it.isFile }
-            .forEach { file ->
-                checked++
-                val path = file.absolutePath
-                val stamp = FileFingerprint(path, file.length(), file.lastModified())
-                newFingerprints[path] = stamp
-
-                val oldStamp = previous.fingerprints[path]
-                val unchanged = oldStamp != null &&
-                    oldStamp.sizeBytes == stamp.sizeBytes &&
-                    oldStamp.modifiedMillis == stamp.modifiedMillis
-
-                if (unchanged) {
-                    previousFiles[path]?.let(found::add)
-                } else {
-                    inspectFile(file)?.let(found::add)
-                }
+        fun check(
+            stamp: FileFingerprint,
+            itemId: String,
+            name: String,
+            access: ArchiveAccess,
+            locator: String,
+            fingerprints: MutableMap<String, FileFingerprint>,
+            open: () -> InputStream
+        ) {
+            checked++
+            if (checked == 1 || checked % 64 == 0) onProgress(checked)
+            val old = oldItems[itemId]
+            // Unknown provider metadata and failed opens must never create stale negative cache entries.
+            val comparable = stamp.sizeBytes >= 0L && stamp.modifiedMillis > 0L
+            if (comparable && oldFingerprints[stamp.path] == stamp && (old == null || old.displayName == name)) {
+                fingerprints[stamp.path] = stamp
+                old?.let(found::add)
+                return
             }
-
-        return ScanResult(
-            items = (found + preservedContent)
-                .distinctBy { it.id }
-                .sortedByDescending { it.modifiedMillis },
-            filesChecked = checked,
-            fingerprints = newFingerprints
-        )
+            try {
+                inspect(name, locator, access, itemId, stamp.sizeBytes, stamp.modifiedMillis, open)?.let(found::add)
+                if (comparable) fingerprints[stamp.path] = stamp
+            } catch (_: IOException) {
+                // Retry on next scan; a transient read failure is not a non-web file.
+                fingerprints.remove(stamp.path)
+            } catch (_: SecurityException) {
+                fingerprints.remove(stamp.path)
+            }
+        }
     }
 
-    private fun inspectFile(file: File): ArchiveItem? {
-        if (file.length() < 16L || file.length() > MAX_ARCHIVE_BYTES) return null
-        val prefix = runCatching { FileInputStream(file).use { it.readPrefix() } }.getOrNull() ?: return null
-        val format = detectFormat(prefix) ?: return null
+    private fun inspect(
+        name: String,
+        locator: String,
+        access: ArchiveAccess,
+        id: String,
+        size: Long,
+        modified: Long,
+        open: () -> InputStream
+    ): ArchiveItem? {
+        if (size in 0L..5L || size > MAX_ARCHIVE_BYTES) return null
+        val prefix = open().use { ArchiveSignature.readCandidate(it) } ?: return null
+        val format = detectFormat(prefix, name) ?: return null
         val title = when (format) {
             ArchiveFormat.MHTML -> MhtmlParser.previewTitle(prefix)
-            ArchiveFormat.HTML -> MhtmlParser.previewHtmlTitle(prefix)
-        }.orEmpty().ifBlank { file.name }
-
-        return ArchiveItem(
-            id = "file:${file.absolutePath}",
-            displayName = file.name,
-            locator = file.absolutePath,
-            access = ArchiveAccess.FILE,
-            format = format,
-            sizeBytes = file.length(),
-            modifiedMillis = file.lastModified(),
-            title = title,
-            sourceUrl = if (format == ArchiveFormat.MHTML) snapshotLocation(prefix) else null,
-            hasExtension = hasKnownExtension(file.name, format)
-        )
-    }
-
-    private fun inspectContent(uri: Uri, name: String, size: Long, modified: Long): ArchiveItem? {
-        if (size > MAX_ARCHIVE_BYTES) return null
-        val prefix = context.contentResolver.openInputStream(uri)?.use { it.readPrefix() } ?: return null
-        val format = detectFormat(prefix) ?: return null
-        val title = when (format) {
-            ArchiveFormat.MHTML -> MhtmlParser.previewTitle(prefix)
-            ArchiveFormat.HTML -> MhtmlParser.previewHtmlTitle(prefix)
+            ArchiveFormat.HTML -> MhtmlParser.previewHtmlTitle(prefix, allowHtmlFragment = hasKnownExtension(name, format))
         }.orEmpty().ifBlank { name }
 
         return ArchiveItem(
-            id = "content:$uri",
+            id = id,
             displayName = name,
-            locator = uri.toString(),
-            access = ArchiveAccess.CONTENT,
+            locator = locator,
+            access = access,
             format = format,
-            sizeBytes = size,
+            sizeBytes = size.coerceAtLeast(0L),
             modifiedMillis = modified,
             title = title,
             sourceUrl = if (format == ArchiveFormat.MHTML) snapshotLocation(prefix) else null,
@@ -185,27 +266,18 @@ class ArchiveScanner(private val context: Context) {
         )
     }
 
-    private fun detectFormat(prefix: ByteArray): ArchiveFormat? = when {
-        MhtmlParser.looksLikeMhtml(prefix) -> ArchiveFormat.MHTML
-        MhtmlParser.looksLikeHtml(prefix) -> ArchiveFormat.HTML
-        else -> null
-    }
-
-    private fun InputStream.readPrefix(): ByteArray {
-        val buffer = ByteArray(PREFIX_BYTES)
-        var total = 0
-        while (total < buffer.size) {
-            val read = read(buffer, total, buffer.size - total)
-            if (read <= 0) break
-            total += read
+    private fun detectFormat(prefix: ByteArray, name: String): ArchiveFormat? =
+        when (ArchiveSignature.detect(prefix, allowHtmlFragment = hasKnownExtension(name, ArchiveFormat.HTML))) {
+            ArchiveSignature.Format.MHTML -> ArchiveFormat.MHTML
+            ArchiveSignature.Format.HTML -> ArchiveFormat.HTML
+            null -> null
         }
-        return buffer.copyOf(total)
-    }
 
     private fun snapshotLocation(prefix: ByteArray): String? {
         val text = prefix.toString(Charsets.ISO_8859_1)
+            .substringBefore("\r\n\r\n").substringBefore("\n\n")
             .replace(Regex("\\r?\\n[ \\t]+"), " ")
-        return Regex("(?im)^Snapshot-Content-Location:\\s*(.+)$")
+        return Regex("(?im)^Snapshot-Content-Location:[ \\t]*(.+)$")
             .find(text)?.groupValues?.getOrNull(1)?.trim()
     }
 
@@ -218,7 +290,15 @@ class ArchiveScanner(private val context: Context) {
     }
 
     companion object {
-        const val PREFIX_BYTES = 512 * 1024
+        private const val CONTENT_PREFIX = "content:"
+        private const val MAX_DEPTH = 16
+        private val CHILD_COLUMNS = arrayOf(
+            Document.COLUMN_DOCUMENT_ID,
+            Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_MIME_TYPE,
+            Document.COLUMN_SIZE,
+            Document.COLUMN_LAST_MODIFIED
+        )
         const val MAX_ARCHIVE_BYTES = 256L * 1024L * 1024L
     }
 }

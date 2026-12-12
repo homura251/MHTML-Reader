@@ -1,0 +1,4 @@
+# AndroidViewModel factory calls this constructor reflectively.
+-keepclassmembers,allowoptimization class com.example.mhtmllens.MainViewModel {
+    public <init>(android.app.Application);
+}

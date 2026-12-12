@@ -1,5 +1,6 @@
 package com.example.mhtmllens
 
+import android.animation.ValueAnimator
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -19,7 +20,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -45,27 +46,12 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.Description
-import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.OpenInBrowser
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MediumExtendedFloatingActionButton
@@ -83,12 +69,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.WavyProgressIndicatorDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -101,9 +89,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -171,7 +158,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class LibraryFilter { ALL, NO_EXTENSION, NAMED }
+private enum class LibraryFilter { ALL, MHTML, HTML, NO_EXTENSION, NAMED }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -235,14 +222,27 @@ private fun LibraryScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(LibraryFilter.ALL) }
 
+    val filterCounts = remember(ui.archives) {
+        val noExtension = ui.archives.count { !it.hasExtension }
+        val mhtml = ui.archives.count { it.format == ArchiveFormat.MHTML }
+        listOf(
+            LibraryFilter.ALL to "全部 ${ui.archives.size}",
+            LibraryFilter.MHTML to "MHTML $mhtml",
+            LibraryFilter.HTML to "HTML ${ui.archives.size - mhtml}",
+            LibraryFilter.NO_EXTENSION to "无后缀 $noExtension",
+            LibraryFilter.NAMED to "有后缀 ${ui.archives.size - noExtension}"
+        )
+    }
     val filtered = remember(ui.archives, query, filter) {
+        val q = query.trim()
         ui.archives.filter { item ->
             val matchesFilter = when (filter) {
                 LibraryFilter.ALL -> true
+                LibraryFilter.MHTML -> item.format == ArchiveFormat.MHTML
+                LibraryFilter.HTML -> item.format == ArchiveFormat.HTML
                 LibraryFilter.NO_EXTENSION -> !item.hasExtension
                 LibraryFilter.NAMED -> item.hasExtension
             }
-            val q = query.trim()
             val matchesQuery = q.isBlank() ||
                 item.title.contains(q, ignoreCase = true) ||
                 item.displayName.contains(q, ignoreCase = true) ||
@@ -258,7 +258,7 @@ private fun LibraryScreen(
             if (!ui.isScanning) {
                 MediumExtendedFloatingActionButton(
                     onClick = if (ui.permissionRequired) onRequestAllFiles else onScan,
-                    icon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+                    icon = { Icon(painterResource(R.drawable.ic_material_refresh), contentDescription = null) },
                     text = { Text("扫描") }
                 )
             }
@@ -291,7 +291,7 @@ private fun LibraryScreen(
                 top = 12.dp,
                 bottom = 104.dp
             ),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)
         ) {
             item(key = "summary") {
                 SummaryCard(
@@ -317,28 +317,24 @@ private fun LibraryScreen(
                         onValueChange = { query = it },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
-                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        leadingIcon = { Icon(painterResource(R.drawable.ic_material_search), contentDescription = null) },
                         trailingIcon = {
                             AnimatedVisibility(query.isNotEmpty()) {
                                 IconButton(onClick = { query = "" }) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "清空搜索")
+                                    Icon(painterResource(R.drawable.ic_material_close), contentDescription = "清空搜索")
                                 }
                             }
                         },
                         placeholder = { Text("搜索标题、文件名或来源") },
-                        shape = RoundedCornerShape(28.dp)
+                        shape = MaterialTheme.shapes.extraLarge
                     )
 
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        LibraryFilterButton("全部 ${ui.archives.size}", filter == LibraryFilter.ALL) {
-                            filter = LibraryFilter.ALL
-                        }
-                        val noExt = ui.archives.count { !it.hasExtension }
-                        LibraryFilterButton("无后缀 $noExt", filter == LibraryFilter.NO_EXTENSION) {
-                            filter = LibraryFilter.NO_EXTENSION
-                        }
-                        LibraryFilterButton("有后缀", filter == LibraryFilter.NAMED) {
-                            filter = LibraryFilter.NAMED
+                    FlowRow(
+                        modifier = Modifier.selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        filterCounts.forEach { (value, label) ->
+                            LibraryFilterButton(label, filter == value) { filter = value }
                         }
                     }
                 }
@@ -353,13 +349,10 @@ private fun LibraryScreen(
                 }
             } else {
                 itemsIndexed(filtered, key = { _, item -> item.id }) { index, item ->
-                    val top = if (index == 0) 28.dp else 8.dp
-                    val bottom = if (index == filtered.lastIndex) 28.dp else 8.dp
                     ArchiveRow(
                         modifier = Modifier.animateItem(),
-                        shape = RoundedCornerShape(
-                            topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom
-                        ),
+                        index = index,
+                        count = filtered.size,
                         item = item,
                         loading = ui.loadingId == item.id,
                         onClick = { onOpen(item) }
@@ -412,7 +405,7 @@ private fun SummaryCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        Icons.Rounded.Description,
+                        painterResource(R.drawable.ic_material_description),
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimary
                     )
@@ -427,6 +420,8 @@ private fun SummaryCard(
                     Text(
                         if (permissionRequired) {
                             "Android 11+ 需要“所有文件访问”才能自动发现 Chrome 保存的无后缀网页。"
+                        } else if (scanning) {
+                            if (checked > 0) "正在检查文件 · 已检查 $checked 个" else "正在读取文件夹"
                         } else if (checked > 0) {
                             "已检查 $checked 个文件；未变化文件使用本地索引，不重复读取内容。"
                         } else {
@@ -439,7 +434,24 @@ private fun SummaryCard(
             }
 
             AnimatedVisibility(scanning) {
-                LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                if (ValueAnimator.areAnimatorsEnabled()) {
+                    val wavelength = WavyProgressIndicatorDefaults.LinearIndeterminateWavelength
+                    LinearWavyProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.18f),
+                        amplitude = 0.65f,
+                        wavelength = wavelength,
+                        waveSpeed = wavelength / 2.5f
+                    )
+                } else {
+                    Box(
+                        Modifier.fillMaxWidth().height(4.dp)
+                            .clip(MaterialTheme.shapes.extraSmall)
+                            .background(MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.25f))
+                            .progressSemantics()
+                    )
+                }
             }
 
             FlowRow(
@@ -450,17 +462,17 @@ private fun SummaryCard(
                     Button(onClick = onRequestAllFiles, shapes = ButtonDefaults.shapes()) { Text("授权并扫描") }
                 } else {
                     Button(onClick = onScan, enabled = !scanning, shapes = ButtonDefaults.shapes()) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(painterResource(R.drawable.ic_material_refresh), contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(if (scanning) "正在扫描" else "扫描 Downloads")
+                        Text(if (scanning) "正在扫描" else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "扫描 Downloads" else "选择文件夹扫描")
                     }
                 }
                 FilledTonalButton(onClick = onPickFile, shapes = ButtonDefaults.shapes()) { Text("打开文件") }
             }
 
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                TextButton(onClick = onPickFolder) {
-                    Icon(Icons.Rounded.Folder, contentDescription = null, modifier = Modifier.size(18.dp))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                TextButton(onClick = onPickFolder, enabled = !scanning) {
+                    Icon(painterResource(R.drawable.ic_material_folder), contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("选择文件夹扫描")
                 }
@@ -471,18 +483,20 @@ private fun SummaryCard(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
-private fun ArchiveRow(modifier: Modifier, shape: Shape, item: ArchiveItem, loading: Boolean, onClick: () -> Unit) {
-    Card(
+private fun ArchiveRow(
+    modifier: Modifier,
+    index: Int,
+    count: Int,
+    item: ArchiveItem,
+    loading: Boolean,
+    onClick: () -> Unit
+) {
+    SegmentedListItem(
         onClick = onClick,
         enabled = !loading,
         modifier = modifier.fillMaxWidth(),
-        shape = shape,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-    ) {
-        Row(
-            modifier = Modifier.padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        shapes = ListItemDefaults.segmentedShapes(index = index, count = count),
+        leadingContent = {
             Box(
                 modifier = Modifier
                     .size(48.dp)
@@ -497,45 +511,45 @@ private fun ArchiveRow(modifier: Modifier, shape: Shape, item: ArchiveItem, load
                     LoadingIndicator(modifier = Modifier.size(32.dp))
                 } else {
                     Icon(
-                        Icons.Rounded.Description,
+                        painterResource(R.drawable.ic_material_description),
                         contentDescription = null,
                         tint = if (item.hasExtension) MaterialTheme.colorScheme.onSecondaryContainer
                             else MaterialTheme.colorScheme.onTertiaryContainer
                     )
                 }
             }
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text(
-                    item.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+        }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(
+                item.title,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            val secondary = sourceHost(item.sourceUrl) ?: item.displayName
+            Text(
+                secondary,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                StatusPill(
+                    when (item.format) {
+                        ArchiveFormat.MHTML -> if (item.hasExtension) "MHTML" else "MHTML · 无后缀"
+                        ArchiveFormat.HTML -> if (item.hasExtension) "HTML" else "HTML · 无后缀"
+                    }
                 )
-                val secondary = sourceHost(item.sourceUrl) ?: item.displayName
                 Text(
-                    secondary,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    "${formatBytes(item.sizeBytes)} · ${formatDate(item.modifiedMillis)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    StatusPill(
-                        when (item.format) {
-                            ArchiveFormat.MHTML -> if (item.hasExtension) "MHTML" else "MHTML · 无后缀"
-                            ArchiveFormat.HTML -> if (item.hasExtension) "HTML" else "HTML · 无后缀"
-                        }
-                    )
-                    Text(
-                        "${formatBytes(item.sizeBytes)} · ${formatDate(item.modifiedMillis)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
             }
         }
     }
@@ -564,7 +578,7 @@ private fun EmptyLibrary(hasAny: Boolean, onPickFile: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Icon(
-            if (hasAny) Icons.Rounded.Search else Icons.Rounded.Folder,
+            if (hasAny) painterResource(R.drawable.ic_material_search) else painterResource(R.drawable.ic_material_folder),
             contentDescription = null,
             modifier = Modifier.size(42.dp),
             tint = MaterialTheme.colorScheme.onSurfaceVariant
@@ -626,7 +640,7 @@ private fun ReaderScreen(
                 CenterAlignedTopAppBar(
                     navigationIcon = {
                         IconButton(onClick = onBack) {
-                            Icon(Icons.Rounded.ArrowBack, contentDescription = "返回")
+                            Icon(painterResource(R.drawable.ic_material_arrow_back), contentDescription = "返回")
                         }
                     },
                     title = {
@@ -654,10 +668,10 @@ private fun ReaderScreen(
                                 if (!it) searchQuery = ""
                             }
                         ) {
-                            Icon(Icons.Rounded.Search, contentDescription = "页内搜索")
+                            Icon(painterResource(R.drawable.ic_material_search), contentDescription = "页内搜索")
                         }
                         FilledTonalIconButton(onClick = { showSettings = true }) {
-                            Icon(Icons.Rounded.Settings, contentDescription = "阅读设置")
+                            Icon(painterResource(R.drawable.ic_material_settings), contentDescription = "阅读设置")
                         }
                     }
                 )
@@ -746,22 +760,22 @@ private fun PageSearchBar(
             modifier = Modifier.weight(1f),
             singleLine = true,
             placeholder = { Text("在页面中查找") },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            leadingIcon = { Icon(painterResource(R.drawable.ic_material_search), contentDescription = null) },
             supportingText = if (query.isNotEmpty()) {
                 { Text(if (total > 0) "$active / $total" else "没有匹配") }
             } else null,
             keyboardOptions = KeyboardOptions.Default,
             keyboardActions = KeyboardActions(onSearch = { onNext() }),
-            shape = RoundedCornerShape(20.dp)
+            shape = MaterialTheme.shapes.large
         )
         IconButton(onClick = onPrevious, enabled = query.isNotBlank()) {
-            Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "上一个")
+            Icon(painterResource(R.drawable.ic_material_keyboard_arrow_up), contentDescription = "上一个")
         }
         IconButton(onClick = onNext, enabled = query.isNotBlank()) {
-            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "下一个")
+            Icon(painterResource(R.drawable.ic_material_keyboard_arrow_down), contentDescription = "下一个")
         }
         IconButton(onClick = onClose) {
-            Icon(Icons.Rounded.Close, contentDescription = "关闭")
+            Icon(painterResource(R.drawable.ic_material_close), contentDescription = "关闭")
         }
     }
 }
@@ -782,7 +796,7 @@ private fun ReaderStatusBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
+        Icon(painterResource(R.drawable.ic_material_lock), contentDescription = null, modifier = Modifier.size(16.dp))
         Text(
             "离线",
             style = MaterialTheme.typography.labelMedium,
@@ -792,17 +806,17 @@ private fun ReaderStatusBar(
         AssistChip(
             onClick = onSettings,
             label = { Text((if (auto) "自动 · " else "") + charset.uppercase(Locale.ROOT)) },
-            leadingIcon = { Icon(Icons.Rounded.TextFields, contentDescription = null, modifier = Modifier.size(16.dp)) }
+            leadingIcon = { Icon(painterResource(R.drawable.ic_material_text_fields), contentDescription = null, modifier = Modifier.size(16.dp)) }
         )
         AssistChip(
             onClick = onSettings,
             label = { Text(if (scriptsEnabled) "脚本开" else "脚本关") },
-            leadingIcon = { Icon(Icons.Rounded.Code, contentDescription = null, modifier = Modifier.size(16.dp)) }
+            leadingIcon = { Icon(painterResource(R.drawable.ic_material_code), contentDescription = null, modifier = Modifier.size(16.dp)) }
         )
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ReaderSettingsSheet(
     detectedCharset: String,
@@ -842,36 +856,25 @@ private fun ReaderSettingsSheet(
             Text("字符编码", style = MaterialTheme.typography.titleMedium)
             Column(
                 modifier = Modifier.selectableGroup(),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)
             ) {
-            options.forEach { (value, label) ->
-                val selected = selectedCharset == value
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(if (selected) 24.dp else 12.dp))
-                        .background(
-                            if (selected) MaterialTheme.colorScheme.secondaryContainer
-                            else MaterialTheme.colorScheme.surfaceContainerHigh
-                        )
-                        .selectable(selected = selected, role = Role.RadioButton, onClick = { onCharset(value) })
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        if (selected) Icons.Rounded.Check else Icons.Rounded.Language,
-                        contentDescription = null,
-                        tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        label,
-                        modifier = Modifier.weight(1f),
-                        color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer
-                            else MaterialTheme.colorScheme.onSurface
-                    )
+                options.forEachIndexed { index, (value, label) ->
+                    val selected = selectedCharset == value
+                    SegmentedListItem(
+                        selected = selected,
+                        onClick = { onCharset(value) },
+                        shapes = ListItemDefaults.segmentedShapes(index = index, count = options.size),
+                        modifier = Modifier.fillMaxWidth(),
+                        leadingContent = {
+                            Icon(
+                                if (selected) painterResource(R.drawable.ic_material_check) else painterResource(R.drawable.ic_material_language),
+                                contentDescription = null
+                            )
+                        }
+                    ) {
+                        Text(label)
+                    }
                 }
-            }
             }
 
             HorizontalDivider()
@@ -884,7 +887,7 @@ private fun ReaderSettingsSheet(
                 Column(Modifier.weight(1f)) {
                     Text("允许存档脚本", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "默认关闭。即使开启，未收录在 MHTML 内的网络请求仍会被拦截。",
+                        "默认关闭。显示不完整时可尝试开启；未存入文件的图片、字体、子页面或懒加载内容不能补回，外部网络请求仍会被拦截。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
