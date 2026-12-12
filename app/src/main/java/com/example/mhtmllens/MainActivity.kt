@@ -64,6 +64,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -99,6 +100,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.mhtmllens.browser.ArchiveWebView
 import com.example.mhtmllens.model.ArchiveFormat
 import com.example.mhtmllens.model.ArchiveItem
+import com.example.mhtmllens.scanner.ArchiveScanner
 import com.example.mhtmllens.ui.theme.MhtmlReaderTheme
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -299,6 +301,7 @@ private fun LibraryScreen(
                     count = ui.archives.size,
                     checked = ui.filesChecked,
                     scanning = ui.isScanning,
+                    scanProgress = ui.scanProgress,
                     permissionRequired = ui.permissionRequired,
                     onScan = onScan,
                     onPickFile = onPickFile,
@@ -376,11 +379,49 @@ private fun LibraryFilterButton(label: String, selected: Boolean, onClick: () ->
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
+private fun ScanProgressBar(progress: Float?) {
+    val active = MaterialTheme.colorScheme.onPrimaryContainer
+    val track = MaterialTheme.colorScheme.primary.copy(alpha = 0.36f)
+    when {
+        progress == null -> {
+            // Directory enumeration has no denominator; don't imply any files are checked.
+            Box(
+                Modifier.fillMaxWidth().height(4.dp)
+                    .clip(MaterialTheme.shapes.extraSmall)
+                    .background(track)
+                    .progressSemantics()
+            )
+        }
+        ValueAnimator.areAnimatorsEnabled() -> {
+            val wavelength = WavyProgressIndicatorDefaults.LinearDeterminateWavelength
+            // The native determinate indicator waves only its filled segment;
+            // the Material track for the remaining segment stays straight.
+            LinearWavyProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth(),
+                color = active,
+                trackColor = track,
+                amplitude = { 0.65f },
+                wavelength = wavelength,
+                waveSpeed = wavelength / 2.5f
+            )
+        }
+        else -> LinearProgressIndicator(
+            progress = { progress },
+            modifier = Modifier.fillMaxWidth(),
+            color = active,
+            trackColor = track
+        )
+    }
+}
+
+@Composable
 private fun SummaryCard(
     modifier: Modifier = Modifier,
     count: Int,
     checked: Int,
     scanning: Boolean,
+    scanProgress: ArchiveScanner.Progress?,
     permissionRequired: Boolean,
     onScan: () -> Unit,
     onPickFile: () -> Unit,
@@ -421,7 +462,11 @@ private fun SummaryCard(
                         if (permissionRequired) {
                             "Android 11+ 需要“所有文件访问”才能自动发现 Chrome 保存的无后缀网页。"
                         } else if (scanning) {
-                            if (checked > 0) "正在检查文件 · 已检查 $checked 个" else "正在读取文件夹"
+                            when {
+                                scanProgress == null -> "正在读取文件夹"
+                                scanProgress.isFinishing -> "正在整理结果"
+                                else -> "正在检查文件 · ${scanProgress.checked} / ${scanProgress.total}"
+                            }
                         } else if (checked > 0) {
                             "已检查 $checked 个文件；未变化文件使用本地索引，不重复读取内容。"
                         } else {
@@ -434,24 +479,7 @@ private fun SummaryCard(
             }
 
             AnimatedVisibility(scanning) {
-                if (ValueAnimator.areAnimatorsEnabled()) {
-                    val wavelength = WavyProgressIndicatorDefaults.LinearIndeterminateWavelength
-                    LinearWavyProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.18f),
-                        amplitude = 0.65f,
-                        wavelength = wavelength,
-                        waveSpeed = wavelength / 2.5f
-                    )
-                } else {
-                    Box(
-                        Modifier.fillMaxWidth().height(4.dp)
-                            .clip(MaterialTheme.shapes.extraSmall)
-                            .background(MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.25f))
-                            .progressSemantics()
-                    )
-                }
+                ScanProgressBar(scanProgress?.fraction)
             }
 
             FlowRow(
