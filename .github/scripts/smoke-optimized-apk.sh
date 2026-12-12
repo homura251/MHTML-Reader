@@ -73,10 +73,23 @@ PY
 
 adb wait-for-device
 adb shell cmd uimode night no >/dev/null
-adb shell mkdir -p /sdcard/Download
+adb install "${apks[0]}"
+# sys.boot_completed can precede user emulated-storage FUSE readiness.
+storage_ready=false
+for _ in $(seq 1 20); do
+  if adb shell 'mkdir -p /sdcard/Download && echo ready > /sdcard/Download/.mhtml-ci-probe && rm -f /sdcard/Download/.mhtml-ci-probe' > "$report/storage-ready.log" 2>&1; then
+    storage_ready=true
+    break
+  fi
+  sleep 2
+done
+if [[ "$storage_ready" != true ]]; then
+  cat "$report/storage-ready.log" >&2
+  echo 'Android public Downloads never became writable after boot' >&2
+  exit 1
+fi
 adb push "$tmp/ci-extensionless-archive" "$fixture_path"
 adb push "$tmp/ci-not-a-webpage.log" "$decoy_path"
-adb install "${apks[0]}"
 adb shell appops set --uid "$package" MANAGE_EXTERNAL_STORAGE allow
 adb shell am force-stop "$package"
 adb logcat -c

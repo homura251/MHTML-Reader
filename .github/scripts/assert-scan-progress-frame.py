@@ -91,9 +91,11 @@ def expected_y(xml):
         and len(bounds(n)) == 4
     )
     base = round(bounds(button)[1] * HEIGHT / viewport)
-    # At rest the button follows the summary header. Inserting the progress bar
-    # puts its track near the old button top; subtitle reflow can shift it.
-    return range(max(18, base - 54), min(HEIGHT - 18, base + 55))
+    heading = next((n for n in nodes if n.get("text") == "0 个离线网页" and len(bounds(n)) == 4), None)
+    # Progress is between the summary title and the scan control. Bound the
+    # search to that card while permitting the changing subtitle to reflow.
+    start = round(bounds(heading)[3] * HEIGHT / viewport) + 10 if heading is not None else base - 75
+    return range(max(18, start), min(HEIGHT - 18, base + 45))
 
 
 def main():
