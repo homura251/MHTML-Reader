@@ -142,8 +142,121 @@ if grep -Fq "Process: $package," "$report/crash.log"; then
   echo 'The optimized APK crashed during smoke testing' >&2
   exit 1
 fi
-if adb shell cmd uimode night yes >/dev/null; then
-  sleep 2
-  adb exec-out screencap -p > "$report/reader-dark.png" || true
+printf '%s\n' 'PASS optimized APK cold launch, archive scan, false-positive check, and reader entry' | tee "$report/checks.txt"
+
+# Additional scenarios use only files and device settings on this disposable emulator.
+# No app-side fixture, artificial wait, or debug-only code is injected.
+tap_label() {
+  local xml="$1" name="$2" tap_x tap_y
+  read -r tap_x tap_y < <(python3 - "$xml" "$name" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+for node in ET.parse(sys.argv[1]).iter("node"):
+    if not any(sys.argv[2] in (node.get(key) or "") for key in ("text", "content-desc")):
+        continue
+    bounds = [int(value) for value in re.findall(r"\d+", node.get("bounds", ""))]
+    if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
+        print((bounds[0]+bounds[2])//2, (bounds[1]+bounds[3])//2)
+        break
+else:
+    raise SystemExit(f"No visible control: {sys.argv[2]}")
+PY
+  )
+  adb shell input tap "$tap_x" "$tap_y"
+}
+
+library_has() {
+  local first="$1" second="$2"
+  for _ in $(seq 1 16); do
+    if ui_state && grep -Fq "$first" "$report/window.xml" &&
+       grep -Fq "$second" "$report/window.xml" &&
+       grep -Fq '扫描 Downloads' "$report/window.xml"; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "Expected library text not found: $first / $second" >&2
+  return 1
+}
+
+adb shell input keyevent 4
+library_has "$fixture_title" '全部 1'
+adb shell rm -f "$fixture_path"
+printf '<!doctype html><html><head><meta charset="UTF-8"><title>增量新网页</title></head><body>保留中文</body></html>\n' > "$tmp/increment.html"
+adb push "$tmp/increment.html" /sdcard/Download/ci-increment.html
+tap_label "$report/window.xml" '扫描 Downloads'
+library_has '增量新网页' '全部 1'
+if grep -Fq "$fixture_title" "$report/window.xml" || grep -Eq 'ci-not-a-webpage|Decoy page' "$report/window.xml"; then
+  echo 'Incremental rescan retained a removed archive or indexed the decoy' >&2
+  exit 1
 fi
-printf '%s\n' 'Optimized APK cold launch, archive scan, false-positive check, and reader entry passed.' | tee "$report/checks.txt"
+cp "$report/window.xml" "$report/incremental.xml"
+adb exec-out screencap -p > "$report/incremental-light.png"
+echo 'PASS incremental add/remove with cached folder state' | tee -a "$report/checks.txt"
+
+adb shell rm -f /sdcard/Download/ci-increment.html "$decoy_path"
+[[ -z "$(adb shell 'find /sdcard/Download -type f -print -quit' | tr -d '\r')" ]]
+tap_label "$report/window.xml" '扫描 Downloads'
+library_has '还没有发现离线网页' '全部 0'
+cp "$report/window.xml" "$report/empty.xml"
+adb exec-out screencap -p > "$report/empty-light.png"
+echo 'PASS explicit empty-directory rescan clears old entries' | tee -a "$report/checks.txt"
+
+# Populate enough ordinary decoys to expose the normal transitional UI on video.
+# Same-size non-HTML files never change the app's parsing or timing behavior.
+python3 - "$tmp/progress-fixtures.tar.gz" <<'PY'
+import io, sys, tarfile
+body = b'Ordinary text, not a website.\n' + b'x' * 4070
+with tarfile.open(sys.argv[1], 'w:gz') as archive:
+    for index in range(16000):
+        info = tarfile.TarInfo(f'ci-progress-{index // 1000:02d}/item-{index:05d}.txt')
+        info.size = len(body)
+        archive.addfile(info, io.BytesIO(body))
+PY
+adb push "$tmp/progress-fixtures.tar.gz" /data/local/tmp/mhtml-progress-fixtures.tar.gz
+adb shell 'tar -xzf /data/local/tmp/mhtml-progress-fixtures.tar.gz -C /sdcard/Download'
+adb shell settings put global animator_duration_scale 1
+adb shell settings put global transition_animation_scale 1
+adb shell settings put global window_animation_scale 1
+# Take control coordinates from the real accessibility hierarchy before recording.
+library_has '还没有发现离线网页' '全部 0'
+cp "$report/window.xml" "$report/progress-start.xml"
+adb shell rm -f /sdcard/mhtml-progress.mp4
+adb shell screenrecord --size 540x960 --bit-rate 8000000 --time-limit 12 /sdcard/mhtml-progress.mp4 > "$report/screenrecord.log" 2>&1 &
+recording=$!
+sleep 1
+tap_label "$report/progress-start.xml" '扫描 Downloads'
+wait "$recording"
+adb pull /sdcard/mhtml-progress.mp4 "$report/progress-scan.mp4"
+library_has '已检查 16000 个文件' '全部 0'
+cp "$report/window.xml" "$report/large-complete.xml"
+python3 .github/scripts/assert-scan-progress-frame.py "$report/progress-scan.mp4" "$report/progress-start.xml" "$report"
+echo 'PASS observed an unfilled straight discovery track and an intermediate wave with a straight remainder' | tee -a "$report/checks.txt"
+
+# Simulate Android's reduced-motion setting and verify that the same optimized
+# APK still handles a real scan and reader entry in night mode. These checks
+# establish behavior, not a pixel comparison of the reduced-motion bar.
+adb shell settings put global animator_duration_scale 0
+adb shell settings put global transition_animation_scale 0
+adb shell settings put global window_animation_scale 0
+adb shell cmd uimode night yes >/dev/null
+adb shell 'for folder in /sdcard/Download/ci-progress-*; do rm -rf "$folder"; done'
+adb push "$tmp/ci-extensionless-archive" "$fixture_path"
+library_has '还没有发现离线网页' '全部 0'
+tap_label "$report/window.xml" '扫描 Downloads'
+library_has "$fixture_title" '全部 1'
+cp "$report/window.xml" "$report/night-reduced-motion-library.xml"
+adb exec-out screencap -p > "$report/night-reduced-motion-library.png"
+tap_label "$report/window.xml" "$fixture_title"
+for _ in $(seq 1 12); do
+  if ui_state && grep -Fq '阅读设置' "$report/window.xml"; then break; fi
+  sleep 1
+done
+grep -Fq '阅读设置' "$report/window.xml"
+adb exec-out screencap -p > "$report/night-reduced-motion-reader.png"
+adb shell pidof "$package" | grep -Eq '[0-9]+'
+adb logcat -d -b crash > "$report/crash.log"
+if grep -Fq "Process: $package," "$report/crash.log"; then
+  echo 'The optimized APK crashed during dark/reduced-motion testing' >&2
+  exit 1
+fi
+echo 'PASS dark + reduced-motion scan and reader entry' | tee -a "$report/checks.txt"
