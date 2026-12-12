@@ -31,6 +31,7 @@ data class AppUiState(
     val archives: List<ArchiveItem> = emptyList(),
     val isScanning: Boolean = false,
     val filesChecked: Int = 0,
+    val scanProgress: ArchiveScanner.Progress? = null,
     val permissionRequired: Boolean = false,
     val loadingId: String? = null,
     val selected: LoadedArchive? = null,
@@ -61,7 +62,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun scanDownloads() {
         if (_ui.value.isScanning) return
-        _ui.update { it.copy(isScanning = true, error = null, filesChecked = 0) }
+        _ui.update { it.copy(isScanning = true, error = null, filesChecked = 0, scanProgress = null) }
         viewModelScope.launch {
             indexReady.await()
             val result = runCatching { scanner.scanDownloads(snapshot, ::showScanProgress) }
@@ -84,6 +85,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         archives = updatedArchives,
                         isScanning = false,
+                        scanProgress = null,
                         filesChecked = scan.filesChecked,
                         permissionRequired = scan.permissionRequired
                     )
@@ -95,7 +97,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun scanTree(uri: Uri) {
         if (_ui.value.isScanning) return
         takeReadPermission(uri)
-        _ui.update { it.copy(isScanning = true, error = null, permissionRequired = false, filesChecked = 0) }
+        _ui.update { it.copy(isScanning = true, error = null, permissionRequired = false, filesChecked = 0, scanProgress = null) }
         viewModelScope.launch {
             indexReady.await()
             runCatching { scanner.scanTree(uri, snapshot, ::showScanProgress) }
@@ -115,6 +117,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(
                             archives = merged,
                             isScanning = false,
+                            scanProgress = null,
                             filesChecked = scan.filesChecked
                         )
                     }
@@ -231,13 +234,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         writes.trySend(snapshot)
     }
 
-    private fun showScanProgress(checked: Int) {
-        _ui.update { it.copy(filesChecked = checked) }
+    private fun showScanProgress(progress: ArchiveScanner.Progress) {
+        _ui.update { it.copy(filesChecked = progress.checked, scanProgress = progress) }
     }
 
     private fun endFailedScan(error: Throwable) {
         if (error is CancellationException) throw error
-        _ui.update { it.copy(isScanning = false, error = error.userMessage()) }
+        _ui.update { it.copy(isScanning = false, scanProgress = null, error = error.userMessage()) }
     }
 
     private fun takeReadPermission(uri: Uri) {

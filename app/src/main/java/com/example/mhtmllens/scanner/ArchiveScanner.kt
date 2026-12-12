@@ -35,9 +35,17 @@ class ArchiveScanner(private val context: Context) {
         val treeFiles: Set<String> = emptySet()
     )
 
+    data class Progress(val checked: Int, val total: Int) {
+        val fraction: Float?
+            get() = if (total > 0) checked.coerceIn(0, total).toFloat() / total else null
+
+        val isFinishing: Boolean
+            get() = checked >= total
+    }
+
     suspend fun scanDownloads(
         previous: ArchiveIndexSnapshot = ArchiveIndexSnapshot(),
-        onProgress: (Int) -> Unit = {}
+        onProgress: (Progress) -> Unit = {}
     ): ScanResult = withContext(Dispatchers.IO) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
             return@withContext ScanResult(
@@ -52,27 +60,29 @@ class ArchiveScanner(private val context: Context) {
         if (!downloads.exists() || !downloads.canRead()) {
             return@withContext ScanResult(previous.archives, 0, previous.fingerprints)
         }
-        val pass = ScanPass(previous, onProgress)
+        // Discover files once. Reuse this queue to inspect content, not a second directory walk.
+        val candidates = downloads.walkTopDown()
+            .maxDepth(MAX_DEPTH)
+            .onEnter { dir -> ensureActive(); !dir.name.startsWith('.') }
+            .filter { ensureActive(); it.isFile }
+            .toList()
+        val pass = ScanPass(previous, candidates.size, onProgress)
         // Keep SAF fingerprints; this scan owns only absolute filesystem paths.
         val fingerprints = previous.fingerprints.filterKeys { it.startsWith(CONTENT_PREFIX) }.toMutableMap()
-        downloads.walkTopDown()
-            .maxDepth(MAX_DEPTH)
-            .onEnter { dir -> !dir.name.startsWith('.') }
-            .filter { it.isFile }
-            .forEach { file ->
-                ensureActive()
-                val path = file.absolutePath
-                val stamp = FileFingerprint(path, file.length(), file.lastModified(), file.name)
-                pass.check(
-                    stamp = stamp,
-                    itemId = "file:$path",
-                    name = file.name,
-                    access = ArchiveAccess.FILE,
-                    locator = path,
-                    fingerprints = fingerprints,
-                    open = { FileInputStream(file) }
-                )
-            }
+        candidates.forEach { file ->
+            ensureActive()
+            val path = file.absolutePath
+            val stamp = FileFingerprint(path, file.length(), file.lastModified(), file.name)
+            pass.check(
+                stamp = stamp,
+                itemId = "file:$path",
+                name = file.name,
+                access = ArchiveAccess.FILE,
+                locator = path,
+                fingerprints = fingerprints,
+                open = { FileInputStream(file) }
+            )
+        }
 
         ScanResult(
             items = (pass.found + previous.archives.filter { it.access == ArchiveAccess.CONTENT })
@@ -85,10 +95,10 @@ class ArchiveScanner(private val context: Context) {
     suspend fun scanTree(
         treeUri: Uri,
         previous: ArchiveIndexSnapshot = ArchiveIndexSnapshot(),
-        onProgress: (Int) -> Unit = {}
+        onProgress: (Progress) -> Unit = {}
     ): ScanResult = withContext(Dispatchers.IO) {
         val rootId = DocumentsContract.getTreeDocumentId(treeUri)
-        val pass = ScanPass(previous, onProgress)
+        val candidates = mutableListOf<TreeCandidate>()
         val files = mutableSetOf<String>()
         val visitedDirectories = mutableSetOf<String>()
         val staleTreeFiles = previous.treeFiles[treeUri.toString()].orEmpty()
@@ -100,7 +110,6 @@ class ArchiveScanner(private val context: Context) {
             val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
             // Get metadata once per directory instead of per-row DocumentFile binder calls.
             val folders = mutableListOf<String>()
-            val candidates = mutableListOf<TreeCandidate>()
             val cursor = resolver.query(children, CHILD_COLUMNS, null, null, null)
                 ?: throw IOException("无法读取文件夹")
             cursor.use {
@@ -129,24 +138,24 @@ class ArchiveScanner(private val context: Context) {
                     }
                 }
             }
-            // Open streams after closing the provider cursor (important for
-            // providers that serialize queries, reads, and cursor windows).
-            candidates.forEach { (uri, stamp) ->
-                ensureActive()
-                pass.check(
-                    stamp = stamp,
-                    itemId = stamp.path,
-                    name = stamp.displayName,
-                    access = ArchiveAccess.CONTENT,
-                    locator = uri.toString(),
-                    fingerprints = fingerprints,
-                    open = { resolver.openInputStream(uri) ?: throw IOException("无法读取文件") }
-                )
-            }
             folders.forEach { visit(it, depth + 1) }
         }
 
         visit(rootId, 0)
+        val pass = ScanPass(previous, candidates.size, onProgress)
+        // Enumerate once, and open streams only after the provider cursors are closed.
+        candidates.forEach { (uri, stamp) ->
+            ensureActive()
+            pass.check(
+                stamp = stamp,
+                itemId = stamp.path,
+                name = stamp.displayName,
+                access = ArchiveAccess.CONTENT,
+                locator = uri.toString(),
+                fingerprints = fingerprints,
+                open = { resolver.openInputStream(uri) ?: throw IOException("无法读取文件") }
+            )
+        }
         ScanResult(pass.found.sortedByDescending { it.modifiedMillis }, pass.checked, fingerprints, treeFiles = files)
     }
 
@@ -197,7 +206,16 @@ class ArchiveScanner(private val context: Context) {
 
     private data class TreeCandidate(val uri: Uri, val stamp: FileFingerprint)
 
-    private inner class ScanPass(previous: ArchiveIndexSnapshot, private val onProgress: (Int) -> Unit) {
+    private inner class ScanPass(
+        previous: ArchiveIndexSnapshot,
+        private val total: Int,
+        private val onProgress: (Progress) -> Unit
+    ) {
+        private val reportEvery = maxOf(1, total / 100)
+
+        init {
+            onProgress(Progress(0, total))
+        }
         private val oldItems = previous.archives.associateBy { it.id }
         private val oldFingerprints = previous.fingerprints
         val found = mutableListOf<ArchiveItem>()
@@ -213,24 +231,29 @@ class ArchiveScanner(private val context: Context) {
             fingerprints: MutableMap<String, FileFingerprint>,
             open: () -> InputStream
         ) {
-            checked++
-            if (checked == 1 || checked % 64 == 0) onProgress(checked)
-            val old = oldItems[itemId]
-            // Unknown provider metadata and failed opens must never create stale negative cache entries.
-            val comparable = stamp.sizeBytes >= 0L && stamp.modifiedMillis > 0L
-            if (comparable && oldFingerprints[stamp.path] == stamp && (old == null || old.displayName == name)) {
-                fingerprints[stamp.path] = stamp
-                old?.let(found::add)
-                return
-            }
             try {
-                inspect(name, locator, access, itemId, stamp.sizeBytes, stamp.modifiedMillis, open)?.let(found::add)
-                if (comparable) fingerprints[stamp.path] = stamp
-            } catch (_: IOException) {
-                // Retry on next scan; a transient read failure is not a non-web file.
-                fingerprints.remove(stamp.path)
-            } catch (_: SecurityException) {
-                fingerprints.remove(stamp.path)
+                val old = oldItems[itemId]
+                // Unknown provider metadata and failed opens must never create stale negative cache entries.
+                val comparable = stamp.sizeBytes >= 0L && stamp.modifiedMillis > 0L
+                if (comparable && oldFingerprints[stamp.path] == stamp && (old == null || old.displayName == name)) {
+                    fingerprints[stamp.path] = stamp
+                    old?.let(found::add)
+                    return
+                }
+                try {
+                    inspect(name, locator, access, itemId, stamp.sizeBytes, stamp.modifiedMillis, open)?.let(found::add)
+                    if (comparable) fingerprints[stamp.path] = stamp
+                } catch (_: IOException) {
+                    // Retry on next scan; a transient read failure is not a non-web file.
+                    fingerprints.remove(stamp.path)
+                } catch (_: SecurityException) {
+                    fingerprints.remove(stamp.path)
+                }
+            } finally {
+                checked++
+                if (checked == 1 || checked == total || checked % reportEvery == 0) {
+                    onProgress(Progress(checked, total))
+                }
             }
         }
     }
