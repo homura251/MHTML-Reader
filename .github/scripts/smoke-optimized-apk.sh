@@ -280,4 +280,25 @@ if grep -Fq "Process: $package," "$report/crash.log"; then
 fi
 echo 'PASS dark + reduced-motion scan and reader entry' | tee -a "$report/checks.txt"
 
+# Android Settings renders the installed APK's adaptive icon without any test-only
+# icon resources. Capture in the ordinary system UI under both color schemes.
+for color_mode in night day; do
+  if [[ "$color_mode" == night ]]; then night_value=yes; else night_value=no; fi
+  adb shell cmd uimode night "$night_value" >/dev/null
+  adb shell am start -W -a android.settings.APPLICATION_DETAILS_SETTINGS -d "package:$package" > "$report/icon-settings-$color_mode.txt"
+  grep -q 'Status: ok' "$report/icon-settings-$color_mode.txt"
+  icon_screen=false
+  for _ in $(seq 1 6); do
+    if ui_state && grep -Fq 'MHTML Reader' "$report/window.xml"; then
+      icon_screen=true
+      break
+    fi
+    sleep 1
+  done
+  [[ "$icon_screen" == true ]]
+  cp "$report/window.xml" "$report/icon-settings-$color_mode.xml"
+  adb exec-out screencap -p > "$report/icon-settings-$color_mode.png"
+done
+echo 'PASS installed app information and adaptive-icon screen captured in day and night' | tee -a "$report/checks.txt"
+
 [[ "$visual_ok" == true ]]

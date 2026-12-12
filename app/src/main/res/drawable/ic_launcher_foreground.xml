@@ -1,7 +1,10 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#BDB4FF" android:pathData="M33,25H67Q75,25 75,33V60Q75,68 67,68H33Q25,68 25,60V33Q25,25 33,25Z" />
-    <path android:fillColor="#F8F2FF" android:pathData="M41,36H75Q83,36 83,44V75Q83,83 75,83H41Q33,83 33,75V44Q33,36 41,36Z" />
-    <path android:fillColor="#39356B" android:pathData="M42,46H73Q75,46 75,48Q75,50 73,50H42Q40,50 40,48Q40,46 42,46Z" />
-    <path android:fillColor="#39356B" android:pathData="M43,57H57Q60,57 60,60Q60,63 57,63H43Q40,63 40,60Q40,57 43,57ZM43,68H52Q55,68 55,71Q55,74 52,74H43Q40,74 40,71Q40,68 43,68Z" />
-    <path android:fillColor="#6750A4" android:pathData="M69,54Q70,63 79,65Q70,67 69,76Q67,67 58,65Q67,63 69,54Z" />
+    <!-- Keep the artwork within Android's 66dp-diameter adaptive-icon safe circle. -->
+    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.85" android:scaleY="0.85">
+        <path android:fillColor="#BDB4FF" android:pathData="M33,25H67Q75,25 75,33V60Q75,68 67,68H33Q25,68 25,60V33Q25,25 33,25Z" />
+        <path android:fillColor="#F8F2FF" android:pathData="M41,36H75Q83,36 83,44V75Q83,83 75,83H41Q33,83 33,75V44Q33,36 41,36Z" />
+        <path android:fillColor="#39356B" android:pathData="M42,46H73Q75,46 75,48Q75,50 73,50H42Q40,50 40,48Q40,46 42,46Z" />
+        <path android:fillColor="#39356B" android:pathData="M43,57H57Q60,57 60,60Q60,63 57,63H43Q40,63 40,60Q40,57 43,57ZM43,68H52Q55,68 55,71Q55,74 52,74H43Q40,74 40,71Q40,68 43,68Z" />
+        <path android:fillColor="#6750A4" android:pathData="M69,54Q70,63 79,65Q70,67 69,76Q67,67 58,65Q67,63 69,54Z" />
+    </group>
 </vector>
