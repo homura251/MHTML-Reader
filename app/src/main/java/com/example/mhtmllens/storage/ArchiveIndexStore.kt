@@ -17,7 +17,8 @@ data class FileFingerprint(
 data class ArchiveIndexSnapshot(
     val archives: List<ArchiveItem> = emptyList(),
     val fingerprints: Map<String, FileFingerprint> = emptyMap(),
-    val lastDownloadsScanMillis: Long = 0L
+    val lastDownloadsScanMillis: Long = 0L,
+    val treeFiles: Map<String, Set<String>> = emptyMap()
 )
 
 class ArchiveIndexStore(context: Context) {
@@ -27,6 +28,7 @@ class ArchiveIndexStore(context: Context) {
         if (!indexFile.isFile) return ArchiveIndexSnapshot()
         return runCatching {
             val root = JSONObject(indexFile.readText(Charsets.UTF_8))
+            val current = root.optInt("detectorVersion", 0) == DETECTOR_VERSION
             val archives = mutableListOf<ArchiveItem>()
             val archiveArray = root.optJSONArray("archives") ?: JSONArray()
 
@@ -40,7 +42,10 @@ class ArchiveIndexStore(context: Context) {
                 }.getOrDefault(ArchiveFormat.MHTML)
                 val locator = obj.optString("locator")
                 if (locator.isBlank()) continue
-                if (access == ArchiveAccess.FILE && !File(locator).isFile) continue
+                // Reclassify filesystem entries and both positive/negative fingerprints
+                // once when signatures change. Preserve manually granted SAF entries;
+                // verify them before open and replace them when their folder is rescanned.
+                if (!current && access == ArchiveAccess.FILE) continue
 
                 archives += ArchiveItem(
                     id = obj.optString("id").ifBlank {
@@ -61,7 +66,7 @@ class ArchiveIndexStore(context: Context) {
             }
 
             val fingerprints = linkedMapOf<String, FileFingerprint>()
-            val fileArray = root.optJSONArray("fingerprints") ?: JSONArray()
+            val fileArray = if (current) root.optJSONArray("fingerprints") ?: JSONArray() else JSONArray()
             for (i in 0 until fileArray.length()) {
                 val obj = fileArray.optJSONObject(i) ?: continue
                 val path = obj.optString("path")
@@ -73,10 +78,19 @@ class ArchiveIndexStore(context: Context) {
                 )
             }
 
+            val trees = linkedMapOf<String, Set<String>>()
+            root.optJSONObject("treeFiles")?.let { map ->
+                map.keys().forEach { uri ->
+                    val members = map.optJSONArray(uri) ?: return@forEach
+                    trees[uri] = (0 until members.length())
+                        .map { members.optString(it) }.filter { it.isNotBlank() }.toSet()
+                }
+            }
             ArchiveIndexSnapshot(
                 archives = archives.sortedByDescending { it.modifiedMillis },
                 fingerprints = fingerprints,
-                lastDownloadsScanMillis = root.optLong("lastDownloadsScanMillis", 0L)
+                lastDownloadsScanMillis = if (current) root.optLong("lastDownloadsScanMillis", 0L) else 0L,
+                treeFiles = trees
             )
         }.getOrElse {
             ArchiveIndexSnapshot()
@@ -85,7 +99,8 @@ class ArchiveIndexStore(context: Context) {
 
     fun save(snapshot: ArchiveIndexSnapshot) {
         val root = JSONObject()
-            .put("version", 2)
+            .put("version", 3)
+            .put("detectorVersion", DETECTOR_VERSION)
             .put("lastDownloadsScanMillis", snapshot.lastDownloadsScanMillis)
 
         val archives = JSONArray()
@@ -116,6 +131,11 @@ class ArchiveIndexStore(context: Context) {
             )
         }
         root.put("fingerprints", fingerprints)
+        val treeFiles = JSONObject()
+        snapshot.treeFiles.forEach { (uri, members) ->
+            treeFiles.put(uri, JSONArray(members))
+        }
+        root.put("treeFiles", treeFiles)
 
         val temp = File(indexFile.parentFile, indexFile.name + ".tmp")
         temp.writeText(root.toString(), Charsets.UTF_8)
@@ -123,5 +143,9 @@ class ArchiveIndexStore(context: Context) {
             indexFile.writeText(root.toString(), Charsets.UTF_8)
             temp.delete()
         }
+    }
+
+    private companion object {
+        const val DETECTOR_VERSION = 1
     }
 }

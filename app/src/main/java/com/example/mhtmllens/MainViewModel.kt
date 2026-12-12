@@ -8,12 +8,16 @@ import android.os.Environment
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.mhtmllens.mhtml.MhtmlParser
+import com.example.mhtmllens.model.ArchiveAccess
 import com.example.mhtmllens.model.ArchiveFormat
 import com.example.mhtmllens.model.ArchiveItem
 import com.example.mhtmllens.scanner.ArchiveScanner
 import com.example.mhtmllens.storage.ArchiveIndexSnapshot
 import com.example.mhtmllens.storage.ArchiveIndexStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,25 +40,41 @@ data class AppUiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val scanner = ArchiveScanner(application)
     private val store = ArchiveIndexStore(application)
-    private var snapshot: ArchiveIndexSnapshot = store.load()
+    private var snapshot = ArchiveIndexSnapshot()
+    private val indexReady = CompletableDeferred<Unit>()
+    private val writes = Channel<ArchiveIndexSnapshot>(Channel.CONFLATED)
 
-    private val _ui = MutableStateFlow(
-        AppUiState(
-            archives = snapshot.archives,
-            filesChecked = snapshot.fingerprints.size
-        )
-    )
+    private val _ui = MutableStateFlow(AppUiState())
     val ui: StateFlow<AppUiState> = _ui.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            snapshot = withContext(Dispatchers.IO) { store.load() }
+            _ui.update { it.copy(archives = snapshot.archives, filesChecked = snapshot.fingerprints.size) }
+            indexReady.complete(Unit)
+            scanIfReady()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            for (value in writes) runCatching { store.save(value) }
+        }
+    }
 
     fun scanDownloads() {
         if (_ui.value.isScanning) return
+        _ui.update { it.copy(isScanning = true, error = null, filesChecked = 0) }
         viewModelScope.launch {
-            _ui.update { it.copy(isScanning = true, error = null) }
-            val result = runCatching { scanner.scanDownloads(snapshot) }
+            indexReady.await()
+            val result = runCatching { scanner.scanDownloads(snapshot, ::showScanProgress) }
             result.onSuccess { scan ->
+                val updatedArchives = if (scan.permissionRequired) snapshot.archives else {
+                    // Preserve URIs the user opened while the filesystem pass was running.
+                    (scan.items.filter { it.access == ArchiveAccess.FILE } +
+                        snapshot.archives.filter { it.access == ArchiveAccess.CONTENT })
+                        .distinctBy { it.id }.sortedByDescending { it.modifiedMillis }
+                }
                 if (!scan.permissionRequired) {
-                    snapshot = ArchiveIndexSnapshot(
-                        archives = scan.items,
+                    snapshot = snapshot.copy(
+                        archives = updatedArchives,
                         fingerprints = scan.fingerprints,
                         lastDownloadsScanMillis = System.currentTimeMillis()
                     )
@@ -62,28 +82,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _ui.update {
                     it.copy(
-                        archives = scan.items,
+                        archives = updatedArchives,
                         isScanning = false,
                         filesChecked = scan.filesChecked,
                         permissionRequired = scan.permissionRequired
                     )
                 }
-            }.onFailure { e ->
-                _ui.update { it.copy(isScanning = false, error = e.userMessage()) }
-            }
+            }.onFailure { endFailedScan(it) }
         }
     }
 
     fun scanTree(uri: Uri) {
+        if (_ui.value.isScanning) return
         takeReadPermission(uri)
+        _ui.update { it.copy(isScanning = true, error = null, permissionRequired = false, filesChecked = 0) }
         viewModelScope.launch {
-            _ui.update { it.copy(isScanning = true, error = null, permissionRequired = false) }
-            runCatching { scanner.scanTree(uri) }
+            indexReady.await()
+            runCatching { scanner.scanTree(uri, snapshot, ::showScanProgress) }
                 .onSuccess { scan ->
-                    val merged = (scan.items + snapshot.archives)
+                    val tree = uri.toString()
+                    val replaced = snapshot.treeFiles[tree].orEmpty() + scan.treeFiles
+                    val merged = (scan.items + snapshot.archives.filterNot { it.id in replaced })
                         .distinctBy { it.id }
                         .sortedByDescending { it.modifiedMillis }
-                    snapshot = snapshot.copy(archives = merged)
+                    snapshot = snapshot.copy(
+                        archives = merged,
+                        fingerprints = scan.fingerprints,
+                        treeFiles = snapshot.treeFiles + (tree to scan.treeFiles)
+                    )
                     persistSnapshot()
                     _ui.update {
                         it.copy(
@@ -93,15 +119,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
-                .onFailure { e -> _ui.update { it.copy(isScanning = false, error = e.userMessage()) } }
+                .onFailure { endFailedScan(it) }
         }
     }
 
     fun addAndOpen(uri: Uri) {
         takeReadPermission(uri)
         viewModelScope.launch {
+            indexReady.await()
             _ui.update { it.copy(error = null, loadingId = uri.toString()) }
-            val item = runCatching { scanner.inspectUri(uri) }.getOrNull()
+            val item = runCatching { scanner.inspectUri(uri) }
+                .onFailure { if (it is CancellationException) throw it }.getOrNull()
             if (item == null) {
                 _ui.update {
                     it.copy(
@@ -124,7 +152,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun open(item: ArchiveItem) {
         viewModelScope.launch {
             _ui.update { it.copy(loadingId = item.id, error = null) }
+            val valid = runCatching { scanner.verify(item) }
+            valid.onFailure { if (it is CancellationException) throw it }
+            if (valid.getOrNull() == false) {
+                val remaining = snapshot.archives.filterNot { it.id == item.id }
+                snapshot = snapshot.copy(archives = remaining)
+                persistSnapshot()
+                _ui.update {
+                    it.copy(archives = remaining, loadingId = null, error = "此文件不再符合网页存档格式，已移出书库。")
+                }
+                return@launch
+            }
             val parsed = runCatching {
+                valid.getOrThrow()
                 withContext(Dispatchers.IO) {
                     val bytes = scanner.readArchiveBytes(item)
                     when (item.format) {
@@ -157,6 +197,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }.onFailure { e ->
+                if (e is CancellationException) throw e
                 _ui.update { it.copy(loadingId = null, error = "打开失败：${e.userMessage()}") }
             }
         }
@@ -178,7 +219,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // shown immediately on later launches; the user can manually request an
         // incremental refresh without rereading unchanged files.
         if (
-            canAutoScan &&
+            indexReady.isCompleted && canAutoScan &&
             snapshot.lastDownloadsScanMillis == 0L &&
             !_ui.value.isScanning
         ) {
@@ -187,9 +228,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun persistSnapshot() {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { store.save(snapshot) }
-        }
+        writes.trySend(snapshot)
+    }
+
+    private fun showScanProgress(checked: Int) {
+        _ui.update { it.copy(filesChecked = checked) }
+    }
+
+    private fun endFailedScan(error: Throwable) {
+        if (error is CancellationException) throw error
+        _ui.update { it.copy(isScanning = false, error = error.userMessage()) }
     }
 
     private fun takeReadPermission(uri: Uri) {

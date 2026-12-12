@@ -124,33 +124,15 @@ object MhtmlParser {
         )
     }
 
-    fun looksLikeHtml(prefix: ByteArray): Boolean {
-        if (prefix.isEmpty()) return false
-        val probe = prefix.copyOfRange(0, minOf(prefix.size, 64 * 1024))
-            .toString(StandardCharsets.ISO_8859_1)
-            .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-            .lowercase(Locale.ROOT)
-        if (probe.startsWith("<!doctype html") || probe.startsWith("<html")) return true
-        return probe.contains("<html") && (probe.contains("<head") || probe.contains("<body"))
-    }
+    fun looksLikeHtml(prefix: ByteArray): Boolean = ArchiveSignature.isHtml(prefix)
 
-    fun previewHtmlTitle(prefix: ByteArray): String? {
-        if (!looksLikeHtml(prefix)) return null
+    fun previewHtmlTitle(prefix: ByteArray, allowHtmlFragment: Boolean = false): String? {
+        if (!ArchiveSignature.isHtml(prefix, allowHtmlFragment)) return null
         val charset = detectCharset(null, prefix, "text/html")
         return extractTitle(decodeText(prefix, charset)).takeIf { it.isNotBlank() }
     }
 
-    fun looksLikeMhtml(prefix: ByteArray): Boolean {
-        if (prefix.isEmpty()) return false
-        val ascii = prefix.toString(StandardCharsets.ISO_8859_1)
-        val lower = ascii.lowercase(Locale.ROOT)
-        val mime = lower.contains("mime-version:") &&
-            lower.contains("content-type: multipart/related") &&
-            lower.contains("boundary=")
-        val blink = lower.contains("from: <saved by blink>") &&
-            lower.contains("snapshot-content-location:")
-        return mime || blink
-    }
+    fun looksLikeMhtml(prefix: ByteArray): Boolean = ArchiveSignature.isMhtml(prefix)
 
     fun previewTitle(prefix: ByteArray): String? {
         if (!looksLikeMhtml(prefix)) return null

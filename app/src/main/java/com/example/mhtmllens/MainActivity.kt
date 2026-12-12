@@ -1,5 +1,6 @@
 package com.example.mhtmllens
 
+import android.animation.ValueAnimator
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -19,7 +20,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -50,6 +51,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MediumExtendedFloatingActionButton
@@ -67,12 +69,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.WavyProgressIndicatorDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -85,10 +89,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -156,7 +158,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class LibraryFilter { ALL, NO_EXTENSION, NAMED }
+private enum class LibraryFilter { ALL, MHTML, HTML, NO_EXTENSION, NAMED }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -220,14 +222,27 @@ private fun LibraryScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var filter by rememberSaveable { mutableStateOf(LibraryFilter.ALL) }
 
+    val filterCounts = remember(ui.archives) {
+        val noExtension = ui.archives.count { !it.hasExtension }
+        val mhtml = ui.archives.count { it.format == ArchiveFormat.MHTML }
+        listOf(
+            LibraryFilter.ALL to "全部 ${ui.archives.size}",
+            LibraryFilter.MHTML to "MHTML $mhtml",
+            LibraryFilter.HTML to "HTML ${ui.archives.size - mhtml}",
+            LibraryFilter.NO_EXTENSION to "无后缀 $noExtension",
+            LibraryFilter.NAMED to "有后缀 ${ui.archives.size - noExtension}"
+        )
+    }
     val filtered = remember(ui.archives, query, filter) {
+        val q = query.trim()
         ui.archives.filter { item ->
             val matchesFilter = when (filter) {
                 LibraryFilter.ALL -> true
+                LibraryFilter.MHTML -> item.format == ArchiveFormat.MHTML
+                LibraryFilter.HTML -> item.format == ArchiveFormat.HTML
                 LibraryFilter.NO_EXTENSION -> !item.hasExtension
                 LibraryFilter.NAMED -> item.hasExtension
             }
-            val q = query.trim()
             val matchesQuery = q.isBlank() ||
                 item.title.contains(q, ignoreCase = true) ||
                 item.displayName.contains(q, ignoreCase = true) ||
@@ -276,7 +291,7 @@ private fun LibraryScreen(
                 top = 12.dp,
                 bottom = 104.dp
             ),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)
         ) {
             item(key = "summary") {
                 SummaryCard(
@@ -311,19 +326,15 @@ private fun LibraryScreen(
                             }
                         },
                         placeholder = { Text("搜索标题、文件名或来源") },
-                        shape = RoundedCornerShape(28.dp)
+                        shape = MaterialTheme.shapes.extraLarge
                     )
 
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        LibraryFilterButton("全部 ${ui.archives.size}", filter == LibraryFilter.ALL) {
-                            filter = LibraryFilter.ALL
-                        }
-                        val noExt = ui.archives.count { !it.hasExtension }
-                        LibraryFilterButton("无后缀 $noExt", filter == LibraryFilter.NO_EXTENSION) {
-                            filter = LibraryFilter.NO_EXTENSION
-                        }
-                        LibraryFilterButton("有后缀", filter == LibraryFilter.NAMED) {
-                            filter = LibraryFilter.NAMED
+                    FlowRow(
+                        modifier = Modifier.selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        filterCounts.forEach { (value, label) ->
+                            LibraryFilterButton(label, filter == value) { filter = value }
                         }
                     }
                 }
@@ -338,13 +349,10 @@ private fun LibraryScreen(
                 }
             } else {
                 itemsIndexed(filtered, key = { _, item -> item.id }) { index, item ->
-                    val top = if (index == 0) 28.dp else 8.dp
-                    val bottom = if (index == filtered.lastIndex) 28.dp else 8.dp
                     ArchiveRow(
                         modifier = Modifier.animateItem(),
-                        shape = RoundedCornerShape(
-                            topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom
-                        ),
+                        index = index,
+                        count = filtered.size,
                         item = item,
                         loading = ui.loadingId == item.id,
                         onClick = { onOpen(item) }
@@ -412,6 +420,8 @@ private fun SummaryCard(
                     Text(
                         if (permissionRequired) {
                             "Android 11+ 需要“所有文件访问”才能自动发现 Chrome 保存的无后缀网页。"
+                        } else if (scanning) {
+                            if (checked > 0) "正在检查文件 · 已检查 $checked 个" else "正在读取文件夹"
                         } else if (checked > 0) {
                             "已检查 $checked 个文件；未变化文件使用本地索引，不重复读取内容。"
                         } else {
@@ -424,7 +434,24 @@ private fun SummaryCard(
             }
 
             AnimatedVisibility(scanning) {
-                LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+                if (ValueAnimator.areAnimatorsEnabled()) {
+                    val wavelength = WavyProgressIndicatorDefaults.LinearIndeterminateWavelength
+                    LinearWavyProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.18f),
+                        amplitude = 0.65f,
+                        wavelength = wavelength,
+                        waveSpeed = wavelength / 2.5f
+                    )
+                } else {
+                    Box(
+                        Modifier.fillMaxWidth().height(4.dp)
+                            .clip(MaterialTheme.shapes.extraSmall)
+                            .background(MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.25f))
+                            .progressSemantics()
+                    )
+                }
             }
 
             FlowRow(
@@ -437,14 +464,14 @@ private fun SummaryCard(
                     Button(onClick = onScan, enabled = !scanning, shapes = ButtonDefaults.shapes()) {
                         Icon(painterResource(R.drawable.ic_material_refresh), contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(if (scanning) "正在扫描" else "扫描 Downloads")
+                        Text(if (scanning) "正在扫描" else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "扫描 Downloads" else "选择文件夹扫描")
                     }
                 }
                 FilledTonalButton(onClick = onPickFile, shapes = ButtonDefaults.shapes()) { Text("打开文件") }
             }
 
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                TextButton(onClick = onPickFolder) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                TextButton(onClick = onPickFolder, enabled = !scanning) {
                     Icon(painterResource(R.drawable.ic_material_folder), contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("选择文件夹扫描")
@@ -456,18 +483,20 @@ private fun SummaryCard(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
-private fun ArchiveRow(modifier: Modifier, shape: Shape, item: ArchiveItem, loading: Boolean, onClick: () -> Unit) {
-    Card(
+private fun ArchiveRow(
+    modifier: Modifier,
+    index: Int,
+    count: Int,
+    item: ArchiveItem,
+    loading: Boolean,
+    onClick: () -> Unit
+) {
+    SegmentedListItem(
         onClick = onClick,
         enabled = !loading,
         modifier = modifier.fillMaxWidth(),
-        shape = shape,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-    ) {
-        Row(
-            modifier = Modifier.padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        shapes = ListItemDefaults.segmentedShapes(index = index, count = count),
+        leadingContent = {
             Box(
                 modifier = Modifier
                     .size(48.dp)
@@ -489,38 +518,38 @@ private fun ArchiveRow(modifier: Modifier, shape: Shape, item: ArchiveItem, load
                     )
                 }
             }
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text(
-                    item.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+        }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(
+                item.title,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            val secondary = sourceHost(item.sourceUrl) ?: item.displayName
+            Text(
+                secondary,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                StatusPill(
+                    when (item.format) {
+                        ArchiveFormat.MHTML -> if (item.hasExtension) "MHTML" else "MHTML · 无后缀"
+                        ArchiveFormat.HTML -> if (item.hasExtension) "HTML" else "HTML · 无后缀"
+                    }
                 )
-                val secondary = sourceHost(item.sourceUrl) ?: item.displayName
                 Text(
-                    secondary,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    "${formatBytes(item.sizeBytes)} · ${formatDate(item.modifiedMillis)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    StatusPill(
-                        when (item.format) {
-                            ArchiveFormat.MHTML -> if (item.hasExtension) "MHTML" else "MHTML · 无后缀"
-                            ArchiveFormat.HTML -> if (item.hasExtension) "HTML" else "HTML · 无后缀"
-                        }
-                    )
-                    Text(
-                        "${formatBytes(item.sizeBytes)} · ${formatDate(item.modifiedMillis)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
             }
         }
     }
@@ -737,7 +766,7 @@ private fun PageSearchBar(
             } else null,
             keyboardOptions = KeyboardOptions.Default,
             keyboardActions = KeyboardActions(onSearch = { onNext() }),
-            shape = RoundedCornerShape(20.dp)
+            shape = MaterialTheme.shapes.large
         )
         IconButton(onClick = onPrevious, enabled = query.isNotBlank()) {
             Icon(painterResource(R.drawable.ic_material_keyboard_arrow_up), contentDescription = "上一个")
@@ -787,7 +816,7 @@ private fun ReaderStatusBar(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ReaderSettingsSheet(
     detectedCharset: String,
@@ -827,36 +856,25 @@ private fun ReaderSettingsSheet(
             Text("字符编码", style = MaterialTheme.typography.titleMedium)
             Column(
                 modifier = Modifier.selectableGroup(),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)
             ) {
-            options.forEach { (value, label) ->
-                val selected = selectedCharset == value
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(if (selected) 24.dp else 12.dp))
-                        .background(
-                            if (selected) MaterialTheme.colorScheme.secondaryContainer
-                            else MaterialTheme.colorScheme.surfaceContainerHigh
-                        )
-                        .selectable(selected = selected, role = Role.RadioButton, onClick = { onCharset(value) })
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        if (selected) painterResource(R.drawable.ic_material_check) else painterResource(R.drawable.ic_material_language),
-                        contentDescription = null,
-                        tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        label,
-                        modifier = Modifier.weight(1f),
-                        color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer
-                            else MaterialTheme.colorScheme.onSurface
-                    )
+                options.forEachIndexed { index, (value, label) ->
+                    val selected = selectedCharset == value
+                    SegmentedListItem(
+                        selected = selected,
+                        onClick = { onCharset(value) },
+                        shapes = ListItemDefaults.segmentedShapes(index = index, count = options.size),
+                        modifier = Modifier.fillMaxWidth(),
+                        leadingContent = {
+                            Icon(
+                                if (selected) painterResource(R.drawable.ic_material_check) else painterResource(R.drawable.ic_material_language),
+                                contentDescription = null
+                            )
+                        }
+                    ) {
+                        Text(label)
+                    }
                 }
-            }
             }
 
             HorizontalDivider()
@@ -869,7 +887,7 @@ private fun ReaderSettingsSheet(
                 Column(Modifier.weight(1f)) {
                     Text("允许存档脚本", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "默认关闭。即使开启，未收录在 MHTML 内的网络请求仍会被拦截。",
+                        "默认关闭。显示不完整时可尝试开启；未存入文件的图片、字体、子页面或懒加载内容不能补回，外部网络请求仍会被拦截。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

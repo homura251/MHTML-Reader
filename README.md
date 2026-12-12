@@ -6,15 +6,15 @@
 
 ## 核心能力
 
-- **按内容识别，不按扩展名识别**：读取文件前 512 KiB，检查 MIME `multipart/related`、boundary、Blink snapshot 标记。
-- **扫描 Downloads**：Android 11+ 在用户授予“所有文件访问”后递归扫描 `Download/`；Android 10 及以下使用系统文件夹选择器（SAF）。
+- **按文档结构识别**：先探测开头 4 KiB，普通非网页不再读取较大的前缀；疑似网页最多读 32 KiB。MHTML 验证顶层 multipart/related、真实边界和带来源的 HTML 部件；HTML 验证开头的文档标记，而不是在任意位置匹配标签。无后缀的 Chrome 网页存档仍可识别。
+- **扫描 Downloads 或所选文件夹**：Android 11+ 在用户授予“所有文件访问”后递归扫描 `Download/`，各版本也可用系统选择器（SAF）扫描授权文件夹。首次必须枚举并检查文件；之后同时缓存命中和未命中的文件，大小和修改时间未变化时不再读内容。有些提供方不返回可靠元数据，这些文件仍会检查。
 - **直接打开任意文件**：文件选择器使用 `*/*`，所以无后缀 Chrome 存档也可以选择；打开后再做内容 sniff。
 - **正确处理 MHTML MIME**：支持 quoted-printable、base64、7bit/8bit/binary，按 MIME boundary 拆分资源。
 - **编码不靠 WebView 猜**：根 HTML 的字符集优先级是 `Content-Type charset` → BOM → HTML `<meta charset>` → 严格 UTF-8；解析成 Unicode 后统一重新输出 UTF-8，并注入第一条 `<meta charset="utf-8">`。
 - **编码人工覆盖**：UTF-8、GB18030/GBK、Big5、Shift_JIS、EUC-KR、Windows-1252。
 - **完整离线资源**：HTML/CSS/图片等通过 `Content-Location` / `Content-ID` 映射给 WebView，不需要把源文件重命名成 `.mhtml`。
 - **默认安全**：应用不声明 `INTERNET` 权限；WebView 禁止 file/content 访问；JavaScript 默认关闭；未包含在存档中的 HTTP/HTTPS 请求返回离线 404；主页面的 file/content/intent/自定义协议跳转也会被拦截。
-- **Material 3 Expressive / Material You**：Android 12+ 使用系统动态色；包含明暗主题、原生 ripple/overscroll、M3 container color roles、圆角层级、页内搜索与底部设置 sheet。采用官方 MaterialExpressiveTheme、弹性动效、变形按钮、分组文件列表、波浪进度和变形加载指示器。
+- **Material 3 Expressive / Material You**：书库按 MHTML、HTML 及后缀筛选并显示数量；书库和编码设置使用分段列表；扫描慢速波浪与实时计数，在系统关闭动画时显示静态提示。Android 12+ 使用系统动态色；包含明暗主题、原生 ripple/overscroll、M3 container color roles、圆角层级、页内搜索与底部设置 sheet。采用官方 MaterialExpressiveTheme、弹性动效、变形按钮、分组文件列表、波浪进度和变形加载指示器。
 
 ## 已用真实 Chrome MHTML 验证编码
 
@@ -110,7 +110,7 @@ Android 11+ 明确禁止通过 `ACTION_OPEN_DOCUMENT_TREE` 授权整个 `Downloa
 
 ## Release 瘦身与签名
 
-AGP 9.3 的 `optimization { enable = true }` 开启 R8 Full Mode、代码优化与混淆、优化型资源压缩及默认 keep 规则。只保留 14 个实际使用的 Material Rounded 矢量图标（许可见 `licenses/`）；不限制语言或 ABI，不修改解析器、扫描器、索引或 WebView。
+AGP 9.3 的 `optimization { enable = true }` 开启 R8 Full Mode、代码优化与混淆、优化型资源压缩及默认 keep 规则。只保留 14 个实际使用的 Material Rounded 矢量图标（许可见 `licenses/`）；不限制语言或 ABI。WebView 的离线网络限制、存档 CSP 和默认关闭 JavaScript 的策略不变。
 
 ```bash
 gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease

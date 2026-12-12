@@ -14,7 +14,15 @@ class MhtmlParserTest {
             From: <Saved by Blink>
             Snapshot-Content-Location: https://example.com/
             MIME-Version: 1.0
-            Content-Type: multipart/related; boundary="boundary"
+            Content-Type: multipart/related; type="text/html";
+              boundary="boundary"
+
+            --boundary
+            Content-Type: text/html
+            Content-Location: https://example.com/
+
+            <!doctype html><html><head><title>Offline</title></head><body>内容</body></html>
+            --boundary--
         """.trimIndent().toByteArray(StandardCharsets.ISO_8859_1)
 
         assertTrue(MhtmlParser.looksLikeMhtml(prefix))
