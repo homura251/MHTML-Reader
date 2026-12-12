@@ -105,8 +105,26 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Prepare pre-release APK
+      - name: Confirm signer before publishing an upgrade
+        id: release-signing
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          EXPECTED_RELEASE_CERT: ${{ vars.MHTML_RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          expected="$(printf '%s' "$EXPECTED_RELEASE_CERT" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]:')"
+          actual="$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk \
+            | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p' | tr '[:upper:]' '[:lower:]')"
+          if [[ "$MHTML_SIGNING_MODE" == "Configured private signing key" && "$expected" =~ ^[0-9a-f]{64}$ && "$actual" == "$expected" ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No verified matching release signer. The optimized APK is still available as a CI artifact; no GitHub Release will be published."
+          fi
+
+      - name: Prepare pre-release APK
+        if: steps.release-signing.outputs.publish == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -119,7 +137,7 @@ jobs:
           echo "RELEASE_TAG=pre-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
 
       - name: Publish GitHub pre-release
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: steps.release-signing.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash

@@ -82,7 +82,7 @@ app/build/outputs/apk/debug/app-debug.apk
 
 ## GitHub Actions
 
-`.github/workflows/android-ci.yml` 会在 `main` 分支 Push、Pull Request 和手动触发时运行：安装 JDK 17、Gradle 9.5.0、Android SDK 37.1，执行 Debug 单元测试及 Debug / Release 构建，验证 APK 签名、R8 mapping 与实测体积，只发布优化后的 Release APK。
+`.github/workflows/android-ci.yml` 会在 `main` 分支 Push、Pull Request 和手动触发时运行：安装 JDK 17、Gradle 9.5.0、Android SDK 37.1，执行 Debug 单元测试及 Debug / Release 构建，验证 APK 签名、R8 mapping 与实测体积，在确认签名证书连续性后才会自动发布优化后的 Release APK。
 
 单元测试包含无后缀 Blink MHTML 内容识别，以及 quoted-printable UTF-8 中文防 mojibake 回归测试。
 
@@ -119,4 +119,4 @@ python3 tools/apk_size_report.py app/build/outputs/apk/debug/app-debug.apk app/b
 
 CI 与历史 pre-60（20,082,871 bytes）及本次 Debug APK 比较实测体积，发布 APK 和体积报告，另存 R8 mapping。
 
-默认使用 Debug 签名生成可侧载的 Release 预发布包。不同 CI 运行的 debug keystore 不保证一致，覆盖升级取决于证书是否相同。稳定签名可在 GitHub Actions Secrets 中配置 `MHTML_SIGNING_KEYSTORE_BASE64`、`MHTML_SIGNING_STORE_PASSWORD`、`MHTML_SIGNING_KEY_ALIAS`、`MHTML_SIGNING_KEY_PASSWORD`，仅 main 使用签名 secrets。本地构建使用 `MHTML_SIGNING_KEYSTORE` 指向私有 keystore，并提供后三个环境变量。不要提交私钥或密码。签名不一致时，请先备份数据，勿直接卸载旧版。
+未配置稳定签名时，CI 仅提供 Debug 签名的优化测试包作为 Actions Artifact，不自动发布 GitHub Release。不同 CI 运行的 debug keystore 不保证一致，覆盖升级取决于证书是否相同。稳定签名可在 GitHub Actions Secrets 中配置 `MHTML_SIGNING_KEYSTORE_BASE64`、`MHTML_SIGNING_STORE_PASSWORD`、`MHTML_SIGNING_KEY_ALIAS`、`MHTML_SIGNING_KEY_PASSWORD`，仅 main 使用签名 secrets。仓库 Actions Variables 还需用 `MHTML_RELEASE_CERT_SHA256` 明确记录已分发版本的预期证书 SHA-256；签名缺失或指纹不符时只保留测试包，不发布覆盖升级。不要为了让流程通过而改用新指纹。本地构建使用 `MHTML_SIGNING_KEYSTORE` 指向私有 keystore，并提供后三个环境变量。不要提交私钥或密码。签名不一致时，请先备份数据，勿直接卸载旧版。
