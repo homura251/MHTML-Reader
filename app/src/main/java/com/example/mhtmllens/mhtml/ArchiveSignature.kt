@@ -14,6 +14,7 @@ internal object ArchiveSignature {
     private val mimeField = Regex("^[A-Za-z0-9-]+:[ \\t]*.*")
     private val htmlDoctype = Regex("""(?is)\A<!doctype[ \t\r\n]+html(?:[ \t\r\n][^>]*)?>""")
     private val htmlRoot = Regex("""(?i)\A<html(?=[ \t\r\n/>])[^>]*>""")
+    private val inferredHtmlStart = Regex("""(?is)\A<(?:head|body|title|meta|link|base|style|script|noscript|template|main|article|section|header|nav|h[1-6]|p|div|ul|ol|table|figure)(?=[ \t\r\n/>])[^>]*>""")
     private val headOrBody = Regex("""(?i)\A<(?:head|body)(?=[ \t\r\n/>])[^>]*>""")
     private val partHeaders = Regex("(?m)^([A-Za-z0-9-]+):[^\\n]*")
     private val boundaryParameter = Regex("""(?i)(?:^|;)\s*boundary\s*=\s*(?:"([^"\r\n]+)"|([^\s;]+))""")
@@ -45,7 +46,7 @@ internal object ArchiveSignature {
         if (docType != null) {
             val after = stripHtmlPrologue(body.substring(docType.range.last + 1).trimStart())
                 ?: return false
-            return htmlRoot.containsMatchIn(after) || headOrBody.containsMatchIn(after)
+            return htmlRoot.containsMatchIn(after) || inferredHtmlStart.containsMatchIn(after)
         }
         if (htmlRoot.containsMatchIn(body)) return true
         return allowHtmlFragment && headOrBody.containsMatchIn(body)

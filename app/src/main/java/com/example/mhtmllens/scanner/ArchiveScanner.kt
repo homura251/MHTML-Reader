@@ -62,7 +62,7 @@ class ArchiveScanner(private val context: Context) {
             .forEach { file ->
                 ensureActive()
                 val path = file.absolutePath
-                val stamp = FileFingerprint(path, file.length(), file.lastModified())
+                val stamp = FileFingerprint(path, file.length(), file.lastModified(), file.name)
                 pass.check(
                     stamp = stamp,
                     itemId = "file:$path",
@@ -99,7 +99,8 @@ class ArchiveScanner(private val context: Context) {
             if (depth >= MAX_DEPTH || !visitedDirectories.add(documentId)) return
             val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
             // Get metadata once per directory instead of per-row DocumentFile binder calls.
-            val directories = mutableListOf<String>()
+            val folders = mutableListOf<String>()
+            val candidates = mutableListOf<TreeCandidate>()
             val cursor = resolver.query(children, CHILD_COLUMNS, null, null, null)
                 ?: throw IOException("无法读取文件夹")
             cursor.use {
@@ -112,9 +113,8 @@ class ArchiveScanner(private val context: Context) {
                     ensureActive()
                     val childId = it.getString(idColumn) ?: continue
                     val name = it.getString(nameColumn) ?: "Offline document"
-                    val mimeType = it.getString(mimeColumn)
-                    if (mimeType == Document.MIME_TYPE_DIR) {
-                        directories += childId
+                    if (it.getString(mimeColumn) == Document.MIME_TYPE_DIR) {
+                        folders += childId
                     } else {
                         val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                         val key = "$CONTENT_PREFIX$uri"
@@ -122,21 +122,28 @@ class ArchiveScanner(private val context: Context) {
                         val stamp = FileFingerprint(
                             key,
                             if (sizeColumn >= 0 && !it.isNull(sizeColumn)) it.getLong(sizeColumn) else -1L,
-                            if (modifiedColumn >= 0 && !it.isNull(modifiedColumn)) it.getLong(modifiedColumn) else 0L
+                            if (modifiedColumn >= 0 && !it.isNull(modifiedColumn)) it.getLong(modifiedColumn) else 0L,
+                            name
                         )
-                        pass.check(
-                            stamp = stamp,
-                            itemId = key,
-                            name = name,
-                            access = ArchiveAccess.CONTENT,
-                            locator = uri.toString(),
-                            fingerprints = fingerprints,
-                            open = { resolver.openInputStream(uri) ?: throw IOException("无法读取文件") }
-                        )
+                        candidates += TreeCandidate(uri, stamp)
                     }
                 }
             }
-            directories.forEach { visit(it, depth + 1) }
+            // Open streams after closing the provider cursor (important for
+            // providers that serialize queries, reads, and cursor windows).
+            candidates.forEach { (uri, stamp) ->
+                ensureActive()
+                pass.check(
+                    stamp = stamp,
+                    itemId = stamp.path,
+                    name = stamp.displayName,
+                    access = ArchiveAccess.CONTENT,
+                    locator = uri.toString(),
+                    fingerprints = fingerprints,
+                    open = { resolver.openInputStream(uri) ?: throw IOException("无法读取文件") }
+                )
+            }
+            folders.forEach { visit(it, depth + 1) }
         }
 
         visit(rootId, 0)
@@ -187,6 +194,8 @@ class ArchiveScanner(private val context: Context) {
             return out.toByteArray()
         }
     }
+
+    private data class TreeCandidate(val uri: Uri, val stamp: FileFingerprint)
 
     private inner class ScanPass(previous: ArchiveIndexSnapshot, private val onProgress: (Int) -> Unit) {
         private val oldItems = previous.archives.associateBy { it.id }

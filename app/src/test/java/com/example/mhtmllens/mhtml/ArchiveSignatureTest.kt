@@ -19,6 +19,12 @@ class ArchiveSignatureTest {
     }
 
     @Test
+    fun recognizesDocumentWithDoctypeAndOmittedOptionalTags() {
+        val text = "<!DOCTYPE HTML><!-- export --><meta charset='utf-8'><title>Offline</title><p>中文"
+        assertTrue(MhtmlParser.looksLikeHtml(text.toByteArray()))
+    }
+
+    @Test
     fun rejectsMarkupInLogsSourceJsonAndAfterUnrelatedRoot() {
         val cases = listOf(
             "Documentation: use <html><head><body> in the example.",

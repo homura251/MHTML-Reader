@@ -11,7 +11,8 @@ import java.io.File
 data class FileFingerprint(
     val path: String,
     val sizeBytes: Long,
-    val modifiedMillis: Long
+    val modifiedMillis: Long,
+    val displayName: String = ""
 )
 
 data class ArchiveIndexSnapshot(
@@ -74,7 +75,8 @@ class ArchiveIndexStore(context: Context) {
                 fingerprints[path] = FileFingerprint(
                     path = path,
                     sizeBytes = obj.optLong("sizeBytes", -1L),
-                    modifiedMillis = obj.optLong("modifiedMillis", -1L)
+                    modifiedMillis = obj.optLong("modifiedMillis", -1L),
+                    displayName = obj.optString("displayName")
                 )
             }
 
@@ -128,6 +130,7 @@ class ArchiveIndexStore(context: Context) {
                     .put("path", stamp.path)
                     .put("sizeBytes", stamp.sizeBytes)
                     .put("modifiedMillis", stamp.modifiedMillis)
+                    .put("displayName", stamp.displayName)
             )
         }
         root.put("fingerprints", fingerprints)
