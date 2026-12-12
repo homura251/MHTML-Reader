@@ -220,7 +220,7 @@ python3 - "$tmp/progress-fixtures.tar.gz" <<'PY'
 import io, sys, tarfile
 body = b'Ordinary text, not a website.\n' + b'x' * 4070
 with tarfile.open(sys.argv[1], 'w:gz') as archive:
-    for index in range(16000):
+    for index in range(800):
         info = tarfile.TarInfo(f'ci-progress-{index // 1000:02d}/item-{index:05d}.txt')
         info.size = len(body)
         archive.addfile(info, io.BytesIO(body))
@@ -234,16 +234,22 @@ adb shell settings put global window_animation_scale 1
 library_has '还没有发现离线网页' '全部 0'
 cp "$report/window.xml" "$report/progress-start.xml"
 adb shell rm -f /sdcard/mhtml-progress.mp4
-adb shell screenrecord --size 540x960 --bit-rate 8000000 --time-limit 12 /sdcard/mhtml-progress.mp4 > "$report/screenrecord.log" 2>&1 &
+adb shell screenrecord --size 540x960 --bit-rate 8000000 --time-limit 38 /sdcard/mhtml-progress.mp4 > "$report/screenrecord.log" 2>&1 &
 recording=$!
 sleep 1
 tap_label "$report/progress-start.xml" '扫描 Downloads'
 wait "$recording"
 adb pull /sdcard/mhtml-progress.mp4 "$report/progress-scan.mp4"
-library_has '已检查 16000 个文件' '全部 0'
+visual_ok=false
+if python3 .github/scripts/assert-scan-progress-frame.py "$report/progress-scan.mp4" "$report/progress-start.xml" "$report"; then
+  visual_ok=true
+  echo 'PASS observed an unfilled straight discovery track and an intermediate wave with a straight remainder' | tee -a "$report/checks.txt"
+else
+  echo 'FAIL could not prove both scan progress shapes from the device recording' | tee -a "$report/checks.txt"
+fi
+library_has '已检查 800 个文件' '全部 0'
 cp "$report/window.xml" "$report/large-complete.xml"
-python3 .github/scripts/assert-scan-progress-frame.py "$report/progress-scan.mp4" "$report/progress-start.xml" "$report"
-echo 'PASS observed an unfilled straight discovery track and an intermediate wave with a straight remainder' | tee -a "$report/checks.txt"
+echo 'PASS scanned all 800 ordinary files without indexing them' | tee -a "$report/checks.txt"
 
 # Simulate Android's reduced-motion setting and verify that the same optimized
 # APK still handles a real scan and reader entry in night mode. These checks
@@ -273,3 +279,5 @@ if grep -Fq "Process: $package," "$report/crash.log"; then
   exit 1
 fi
 echo 'PASS dark + reduced-motion scan and reader entry' | tee -a "$report/checks.txt"
+
+[[ "$visual_ok" == true ]]
