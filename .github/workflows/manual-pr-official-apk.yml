@@ -1,0 +1,285 @@
+name: Manually build and officially sign PR APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Open same-repo PR number (for example, 10); no merge required'
+        type: number
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-official-pr-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-pr:
+    name: Verify requested PR and pin its head commit
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+    steps:
+      - name: Resolve a trusted, open, same-repository PR
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::Enter a valid PR number.'
+            exit 1
+          fi
+          pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+          head_sha="$(jq -r '.head.sha' <<< "$pr")"
+          head_repo="$(jq -r '.head.repo.full_name' <<< "$pr")"
+          author="$(jq -r '.user.login' <<< "$pr")"
+          base="$(jq -r '.base.ref' <<< "$pr")"
+          state="$(jq -r '.state' <<< "$pr")"
+          if [[ "$head_repo" != "$GITHUB_REPOSITORY" || "$author" != "$GITHUB_REPOSITORY_OWNER" || "$base" != 'main' || "$state" != 'open' ]]; then
+            echo '::error::Only an open, owner-authored, same-repository PR targeting main can be officially signed.'
+            exit 1
+          fi
+          if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Invalid PR HEAD SHA.'
+            exit 1
+          fi
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+          echo "Building PR #${PR_NUMBER} at ${head_sha} without merging into main." >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build optimized APK without release secrets
+    needs: resolve-pr
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact PR head, not a merge commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve-pr.outputs.head_sha }}
+          persist-credentials: false
+      - name: Check launcher icon
+        run: python3 tools/check_launcher_safe_zone.py
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Gradle 9.5.0
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.5.0'
+          cache-provider: basic
+      - name: Install Android SDK 37.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" 'platforms;android-37.1' 'build-tools;36.0.0'
+      - name: Unit tests and optimized Release build
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+          test -s app/build/outputs/apk/release/app-release.apk
+          test -s app/build/outputs/mapping/release/mapping.txt
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify app/build/outputs/apk/release/app-release.apk
+      - name: Store build artifact for smoke testing and signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: MHTML-Reader-tested-pr-${{ inputs.pr_number }}
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  smoke:
+    name: Test optimized PR APK on Android 35
+    needs: [resolve-pr, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve-pr.outputs.head_sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          name: MHTML-Reader-tested-pr-${{ inputs.pr_number }}
+          path: downloaded-optimized-apk
+      - name: Install video tools when missing
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+      - name: Enable KVM for emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Exercise exact optimized PR APK
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_2
+          disk-size: 2048M
+          disable-animations: true
+          script: bash .github/scripts/smoke-optimized-apk.sh downloaded-optimized-apk
+      - name: Upload smoke diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MHTML-Reader-manual-pr-smoke-${{ inputs.pr_number }}
+          path: device-smoke-report/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  sign-and-publish:
+    name: Apply verified official signature and publish APK (not ZIP)
+    needs: [resolve-pr, build, smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: read
+    steps:
+      - name: Download APK tested in this exact run
+        uses: actions/download-artifact@v4
+        with:
+          name: MHTML-Reader-tested-pr-${{ inputs.pr_number }}
+          path: tested-apk
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android APK signing tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          "$SDKMANAGER" 'build-tools;36.0.0'
+      - name: Verify PR has not changed since tests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          TESTED_SHA: ${{ needs.resolve-pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          CURRENT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+          if [[ "$CURRENT_SHA" != "$TESTED_SHA" ]]; then
+            echo '::error::PR changed during testing; re-run manually to sign the new revision.'
+            exit 1
+          fi
+      - name: Sign with official key and verify certificate fingerprint
+        id: signing
+        shell: bash
+        env:
+          MHTML_SIGNING_KEYSTORE_BASE64: ${{ secrets.MHTML_SIGNING_KEYSTORE_BASE64 }}
+          MHTML_SIGNING_STORE_PASSWORD: ${{ secrets.MHTML_SIGNING_STORE_PASSWORD }}
+          MHTML_SIGNING_KEY_ALIAS: ${{ secrets.MHTML_SIGNING_KEY_ALIAS }}
+          MHTML_SIGNING_KEY_PASSWORD: ${{ secrets.MHTML_SIGNING_KEY_PASSWORD }}
+          EXPECTED_RELEASE_CERT: ${{ vars.MHTML_RELEASE_CERT_SHA256 }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          TESTED_SHA: ${{ needs.resolve-pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          : "${MHTML_SIGNING_KEYSTORE_BASE64:?Missing MHTML_SIGNING_KEYSTORE_BASE64 secret}"
+          : "${MHTML_SIGNING_STORE_PASSWORD:?Missing MHTML_SIGNING_STORE_PASSWORD secret}"
+          : "${MHTML_SIGNING_KEY_ALIAS:?Missing MHTML_SIGNING_KEY_ALIAS secret}"
+          : "${MHTML_SIGNING_KEY_PASSWORD:?Missing MHTML_SIGNING_KEY_PASSWORD secret}"
+          expected="$(printf '%s' "$EXPECTED_RELEASE_CERT" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]:')"
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo '::error::Missing or invalid MHTML_RELEASE_CERT_SHA256 repository variable.'
+            exit 1
+          fi
+          source_apk=tested-apk/app-release.apk
+          test -s "$source_apk"
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          test -x "$APKSIGNER"
+          KEYSTORE="$RUNNER_TEMP/mhtml-official.keystore"
+          umask 077
+          trap 'rm -f "$KEYSTORE"' EXIT
+          printf '%s' "$MHTML_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          SHORT_SHA="${TESTED_SHA::7}"
+          RELEASE_APK="MHTML-Reader-PR${PR_NUMBER}-${SHORT_SHA}-official.apk"
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$MHTML_SIGNING_KEY_ALIAS" \
+            --ks-pass env:MHTML_SIGNING_STORE_PASSWORD \
+            --key-pass env:MHTML_SIGNING_KEY_PASSWORD \
+            --out "$RELEASE_APK" "$source_apk"
+          "$APKSIGNER" verify --verbose "$RELEASE_APK" >/dev/null
+          actual="$("$APKSIGNER" verify --print-certs "$RELEASE_APK" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p' | tr '[:upper:]' '[:lower:]')"
+          if [[ "$actual" != "$expected" ]]; then
+            echo '::error::APK certificate differs from the trusted release certificate; not publishing.'
+            exit 1
+          fi
+          sha256sum "$RELEASE_APK" > "$RELEASE_APK.sha256"
+          echo "apk=$RELEASE_APK" >> "$GITHUB_OUTPUT"
+          echo 'Official APK signature verified against MHTML_RELEASE_CERT_SHA256.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish APK directly as GitHub pre-release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          TESTED_SHA: ${{ needs.resolve-pr.outputs.head_sha }}
+          RELEASE_APK: ${{ steps.signing.outputs.apk }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${TESTED_SHA::7}"
+          TAG="manual-pr-${PR_NUMBER}-${SHORT_SHA}-official"
+          test -s "$RELEASE_APK"
+          cat > release-notes.md <<EOF
+          Official-key-signed optimized APK from PR #${PR_NUMBER}, without merging to main.
+
+          PR head SHA: ${TESTED_SHA}
+          Build and Android 35 smoke tests: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          The APK signing certificate was checked against MHTML_RELEASE_CERT_SHA256.
+          Download the .apk asset directly; it is not a ZIP.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RELEASE_APK" "$RELEASE_APK.sha256" --clobber
+            gh release edit "$TAG" --title "MHTML Reader PR #${PR_NUMBER} official signed (${SHORT_SHA})" --prerelease --notes-file release-notes.md
+          else
+            gh release create "$TAG" "$RELEASE_APK" "$RELEASE_APK.sha256" \
+              --target "$TESTED_SHA" \
+              --title "MHTML Reader PR #${PR_NUMBER} official signed (${SHORT_SHA})" \
+              --notes-file release-notes.md \
+              --prerelease
+          fi
+          echo '### Directly installable APK (no ZIP)' >> "$GITHUB_STEP_SUMMARY"
+          echo "[Download ${RELEASE_APK}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/${RELEASE_APK})" >> "$GITHUB_STEP_SUMMARY"
