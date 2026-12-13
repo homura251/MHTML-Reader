@@ -3,8 +3,6 @@ package com.example.mhtmllens
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.mhtmllens.mhtml.MhtmlParser
@@ -12,6 +10,14 @@ import com.example.mhtmllens.model.ArchiveAccess
 import com.example.mhtmllens.model.ArchiveFormat
 import com.example.mhtmllens.model.ArchiveItem
 import com.example.mhtmllens.scanner.ArchiveScanner
+import com.example.mhtmllens.scanner.ScanFolder
+import com.example.mhtmllens.scanner.ScanRules
+import com.example.mhtmllens.scanner.ScanScope
+import com.example.mhtmllens.storage.ScanFolderStore
+import com.example.mhtmllens.storage.StorageLocations
+import android.provider.DocumentsContract
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import com.example.mhtmllens.storage.ArchiveIndexSnapshot
 import com.example.mhtmllens.storage.ArchiveIndexStore
 import kotlinx.coroutines.CancellationException
@@ -29,21 +35,34 @@ data class LoadedArchive(val item: ArchiveItem, val archive: MhtmlParser.Archive
 
 data class AppUiState(
     val archives: List<ArchiveItem> = emptyList(),
-    val isScanning: Boolean = false,
+    val openedFiles: List<ArchiveItem> = emptyList(),
+    val rules: ScanRules = ScanRules(),
+    val ready: Boolean = false,
+    val canReadStorage: Boolean = false,
+    val canReadDownloads: Boolean = false,
+    val scope: ScanScope = ScanScope.DOWNLOADS,
+    val pending: ScanScope? = null,
     val filesChecked: Int = 0,
     val scanProgress: ArchiveScanner.Progress? = null,
-    val permissionRequired: Boolean = false,
     val loadingId: String? = null,
     val selected: LoadedArchive? = null,
     val error: String? = null
-)
+) {
+    val isScanning: Boolean get() = pending != null
+}
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val scanner = ArchiveScanner(application)
     private val store = ArchiveIndexStore(application)
+    private val wideStore = ArchiveIndexStore(application, wide = true)
+    private val folderStore = ScanFolderStore(application)
+    private val locations = StorageLocations(application)
     private var snapshot = ArchiveIndexSnapshot()
     private val indexReady = CompletableDeferred<Unit>()
     private val writes = Channel<ArchiveIndexSnapshot>(Channel.CONFLATED)
+    private val wideWrites = Channel<ArchiveIndexSnapshot>(Channel.CONFLATED)
+    private var scanJob: Job? = null
+    private var autoScanAttempted = false
 
     private val _ui = MutableStateFlow(AppUiState())
     val ui: StateFlow<AppUiState> = _ui.asStateFlow()
@@ -51,79 +70,186 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             snapshot = withContext(Dispatchers.IO) { store.load() }
-            _ui.update { it.copy(archives = snapshot.archives, filesChecked = snapshot.fingerprints.size) }
+            val rules = runCatching {
+                withContext(Dispatchers.IO) { folderStore.load(snapshot.treeFiles.keys, locations) }
+            }.getOrElse { error ->
+                if (error is CancellationException) throw error
+                indexReady.complete(Unit)
+                _ui.update { it.copy(error = "读取扫描规则失败，已暂停扫描") }
+                return@launch
+            }
+            val direct = downloadsOnly(rules)
+            _ui.update {
+                it.copy(
+                    archives = direct,
+                    openedFiles = manualFiles(),
+                    rules = rules,
+                    ready = true,
+                    filesChecked = if (snapshot.lastDownloadsScanMillis > 0L) snapshot.fingerprints.size else 0
+                )
+            }
             indexReady.complete(Unit)
             scanIfReady()
         }
         viewModelScope.launch(Dispatchers.IO) {
             for (value in writes) runCatching { store.save(value) }
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            for (value in wideWrites) runCatching { wideStore.save(value) }
+        }
     }
 
-    fun scanDownloads() {
-        if (_ui.value.isScanning) return
-        _ui.update { it.copy(isScanning = true, error = null, filesChecked = 0, scanProgress = null) }
-        viewModelScope.launch {
-            indexReady.await()
-            val result = runCatching { scanner.scanDownloads(snapshot, ::showScanProgress) }
-            result.onSuccess { scan ->
-                val updatedArchives = if (scan.permissionRequired) snapshot.archives else {
-                    // Preserve URIs the user opened while the filesystem pass was running.
-                    (scan.items.filter { it.access == ArchiveAccess.FILE } +
-                        snapshot.archives.filter { it.access == ArchiveAccess.CONTENT })
-                        .distinctBy { it.id }.sortedByDescending { it.modifiedMillis }
+    private fun manualFiles() = snapshot.archives.filter {
+        it.access == ArchiveAccess.CONTENT && !DocumentsContract.isTreeUri(it.uri)
+    }
+
+    private fun downloadsOnly(rules: ScanRules): List<ArchiveItem> {
+        if (rules.blocks(locations.downloads.absolutePath)) return emptyList()
+        // Legacy cache may also contain nested Downloads and previously granted trees.
+        return snapshot.archives.filter { item ->
+            when (item.access) {
+                ArchiveAccess.FILE -> item.file.parentFile == locations.downloads
+                ArchiveAccess.CONTENT -> snapshot.lastDownloadsScanMillis > 0 &&
+                    DocumentsContract.isTreeUri(item.uri)
+            }
+        }
+    }
+
+    private fun refreshAccess() {
+        val canRead = scanner.canReadStorage()
+        _ui.update { current ->
+            current.copy(
+                canReadStorage = canRead,
+                canReadDownloads = canRead || current.rules.included.any {
+                    it.localPath == locations.downloads.absolutePath
                 }
-                if (!scan.permissionRequired) {
-                    snapshot = snapshot.copy(
-                        archives = updatedArchives,
+            )
+        }
+    }
+
+    fun scanIfReady() {
+        if (!_ui.value.ready) return
+        refreshAccess()
+        // Nothing on resume or cold launch may trigger recursive device discovery.
+        if (!autoScanAttempted && _ui.value.canReadDownloads &&
+            snapshot.lastDownloadsScanMillis == 0L && !_ui.value.isScanning
+        ) {
+            autoScanAttempted = true
+            scan(ScanScope.DOWNLOADS)
+        }
+    }
+
+    fun scan(scope: ScanScope, selected: ScanFolder? = null) {
+        if (!_ui.value.ready || _ui.value.isScanning) return
+        val rules = _ui.value.rules
+        _ui.update { it.copy(pending = scope, error = null, scanProgress = null) }
+        scanJob = viewModelScope.launch {
+            try {
+                val direct = scope == ScanScope.DOWNLOADS
+                val previous = if (direct) snapshot else withContext(Dispatchers.IO) { wideStore.load() }
+                val scan = scanner.scan(scope, rules, selected, previous) { progress ->
+                    _ui.update { it.copy(scanProgress = progress) }
+                }
+                ensureActive()
+                if (direct) {
+                    // Preserve new direct opens that raced the discovery pass.
+                    snapshot = ArchiveIndexSnapshot(
+                        archives = (scan.items + manualFiles()).distinctBy { it.id },
                         fingerprints = scan.fingerprints,
                         lastDownloadsScanMillis = System.currentTimeMillis()
                     )
                     persistSnapshot()
+                } else {
+                    wideWrites.trySend(ArchiveIndexSnapshot(scan.items, scan.fingerprints))
                 }
                 _ui.update {
                     it.copy(
-                        archives = updatedArchives,
-                        isScanning = false,
-                        scanProgress = null,
+                        archives = scan.items,
+                        scope = scope,
                         filesChecked = scan.filesChecked,
-                        permissionRequired = scan.permissionRequired
+                        error = if (scan.skipped > 0) "已跳过 ${scan.skipped} 个无法读取的位置或文件，请检查授权" else null
                     )
                 }
-            }.onFailure { endFailedScan(it) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ui.update { it.copy(error = e.userMessage()) }
+            } finally {
+                _ui.update { it.copy(pending = null, scanProgress = null) }
+            }
         }
     }
 
-    fun scanTree(uri: Uri) {
+    fun showDownloads() {
         if (_ui.value.isScanning) return
-        takeReadPermission(uri)
-        _ui.update { it.copy(isScanning = true, error = null, permissionRequired = false, filesChecked = 0, scanProgress = null) }
+        _ui.update {
+            it.copy(
+                scope = ScanScope.DOWNLOADS,
+                archives = downloadsOnly(it.rules),
+                filesChecked = if (snapshot.lastDownloadsScanMillis > 0L) snapshot.fingerprints.size else 0
+            )
+        }
+    }
+
+    fun cancelScan() {
+        scanJob?.cancel()
+    }
+
+    fun addFolder(uri: Uri, exclude: Boolean) {
         viewModelScope.launch {
             indexReady.await()
-            runCatching { scanner.scanTree(uri, snapshot, ::showScanProgress) }
-                .onSuccess { scan ->
-                    val tree = uri.toString()
-                    val replaced = snapshot.treeFiles[tree].orEmpty() + scan.treeFiles
-                    val merged = (scan.items + snapshot.archives.filterNot { it.id in replaced })
-                        .distinctBy { it.id }
-                        .sortedByDescending { it.modifiedMillis }
-                    snapshot = snapshot.copy(
-                        archives = merged,
-                        fingerprints = scan.fingerprints,
-                        treeFiles = snapshot.treeFiles + (tree to scan.treeFiles)
+            if (!_ui.value.ready || _ui.value.isScanning) return@launch
+            val folder = try {
+                withContext(Dispatchers.IO) {
+                    getApplication<Application>().contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
-                    persistSnapshot()
-                    _ui.update {
-                        it.copy(
-                            archives = merged,
-                            isScanning = false,
-                            scanProgress = null,
-                            filesChecked = scan.filesChecked
-                        )
-                    }
+                    StorageLocations(getApplication<Application>()).describe(uri)
                 }
-                .onFailure { endFailedScan(it) }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _ui.update { it.copy(error = "无法保留文件夹授权，请重新选择") }
+                return@launch
+            }
+            if (_ui.value.isScanning) return@launch
+            changeFolder(folder, exclude, remove = false)
+            if (!exclude) {
+                if (folder.localPath == locations.downloads.absolutePath) scan(ScanScope.DOWNLOADS)
+                else scan(ScanScope.FOLDERS, folder)
+            }
         }
+    }
+
+    fun excludeLocalFolder(folder: ScanFolder) = changeFolder(folder, exclude = true, remove = false)
+
+    fun removeFolder(folder: ScanFolder, exclude: Boolean) = changeFolder(folder, exclude, remove = true)
+
+    private fun changeFolder(folder: ScanFolder, exclude: Boolean, remove: Boolean) {
+        val current = _ui.value
+        if (!current.ready || current.isScanning) return
+        val next = if (remove) current.rules.remove(folder, exclude) else current.rules.add(folder, exclude)
+        folderStore.save(next)
+        if (remove && (next.excluded + next.included).none { it.uri == folder.uri }) {
+            val uri = Uri.parse(folder.uri)
+            if (uri.scheme == "content") runCatching {
+                getApplication<Application>().contentResolver.releasePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        }
+        // Do not retain stale rows from an excluded/revoked tree. Never initiate a
+        // second device-wide read just because a user edited a setting.
+        val reset = (exclude && !remove) || (!exclude && remove)
+        _ui.update {
+            if (reset) it.copy(
+                rules = next,
+                scope = ScanScope.DOWNLOADS,
+                archives = downloadsOnly(next),
+                filesChecked = 0,
+                error = if (exclude) "已排除此文件夹及子文件夹，不会删除原文件" else "已移除扫描位置"
+            ) else it.copy(rules = next)
+        }
+        refreshAccess()
     }
 
     fun addAndOpen(uri: Uri) {
@@ -147,7 +273,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .sortedByDescending { it.modifiedMillis }
             snapshot = snapshot.copy(archives = merged)
             persistSnapshot()
-            _ui.update { it.copy(archives = merged) }
+            _ui.update { it.copy(openedFiles = manualFiles()) }
             open(item)
         }
     }
@@ -162,7 +288,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 snapshot = snapshot.copy(archives = remaining)
                 persistSnapshot()
                 _ui.update {
-                    it.copy(archives = remaining, loadingId = null, error = "此文件不再符合网页存档格式，已移出书库。")
+                    it.copy(
+                        archives = it.archives.filterNot { row -> row.id == item.id },
+                        openedFiles = manualFiles(),
+                        loadingId = null,
+                        error = "此文件不再符合网页存档格式，已移出书库。"
+                    )
                 }
                 return@launch
             }
@@ -181,22 +312,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             parsed.onSuccess { archive ->
-                val updated = snapshot.archives.map { old ->
-                    if (old.id == item.id && archive.title.isNotBlank()) {
-                        old.copy(
-                            title = archive.title,
-                            sourceUrl = archive.rootUrl ?: old.sourceUrl
-                        )
-                    } else old
-                }
-                snapshot = snapshot.copy(archives = updated)
+                val selectedItem = item.copy(
+                    title = archive.title.ifBlank { item.title },
+                    sourceUrl = archive.rootUrl ?: item.sourceUrl
+                )
+                fun refresh(rows: List<ArchiveItem>) = rows.map { if (it.id == item.id) selectedItem else it }
+                snapshot = snapshot.copy(archives = refresh(snapshot.archives))
                 persistSnapshot()
-                val selectedItem = updated.firstOrNull { it.id == item.id } ?: item
                 _ui.update {
                     it.copy(
                         loadingId = null,
                         selected = LoadedArchive(selectedItem, archive),
-                        archives = updated
+                        archives = refresh(it.archives),
+                        openedFiles = manualFiles()
                     )
                 }
             }.onFailure { e ->
@@ -214,33 +342,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(error = null) }
     }
 
-    fun scanIfReady() {
-        val canAutoScan = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-            Environment.isExternalStorageManager()
-
-        // Auto-scan only once on a fresh install/index. Existing cached results are
-        // shown immediately on later launches; the user can manually request an
-        // incremental refresh without rereading unchanged files.
-        if (
-            indexReady.isCompleted && canAutoScan &&
-            snapshot.lastDownloadsScanMillis == 0L &&
-            !_ui.value.isScanning
-        ) {
-            scanDownloads()
-        }
-    }
-
     private fun persistSnapshot() {
         writes.trySend(snapshot)
-    }
-
-    private fun showScanProgress(progress: ArchiveScanner.Progress) {
-        _ui.update { it.copy(filesChecked = progress.checked, scanProgress = progress) }
-    }
-
-    private fun endFailedScan(error: Throwable) {
-        if (error is CancellationException) throw error
-        _ui.update { it.copy(isScanning = false, scanProgress = null, error = error.userMessage()) }
     }
 
     private fun takeReadPermission(uri: Uri) {

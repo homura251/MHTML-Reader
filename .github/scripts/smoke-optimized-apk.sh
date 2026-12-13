@@ -90,6 +90,12 @@ if [[ "$storage_ready" != true ]]; then
 fi
 adb push "$tmp/ci-extensionless-archive" "$fixture_path"
 adb push "$tmp/ci-not-a-webpage.log" "$decoy_path"
+# A real subfolder exists BEFORE first launch. The cold-start view must still contain one page.
+adb shell 'mkdir -p /sdcard/Download/Skip /sdcard/Download/SkipExtra /sdcard/Documents/CI-Pages'
+for entry in Download/Skip Download/SkipExtra Documents/CI-Pages; do
+  printf '<!doctype html><html><head><meta charset="UTF-8"><title>%s</title></head><body>网页</body></html>\n' "$entry" > "$tmp/nested.html"
+  adb push "$tmp/nested.html" "/sdcard/$entry/page.html"
+done
 adb shell appops set --uid "$package" MANAGE_EXTERNAL_STORAGE allow
 adb shell am force-stop "$package"
 adb logcat -c
@@ -193,6 +199,47 @@ library_has() {
 
 adb shell input keyevent 4
 library_has "$fixture_title" '全部 1'
+# A full scan must reach sibling folders and non-Downloads storage.
+scan_all() {
+  tap_label "$report/window.xml" '扫描全部'
+  for _ in $(seq 1 8); do
+    if ui_state && grep -Fq '开始扫描' "$report/window.xml"; then break; fi
+    sleep 1
+  done
+  tap_label "$report/window.xml" '开始扫描'
+}
+scan_all
+library_has '全部网页 · 共享存储' '全部 4'
+cp "$report/window.xml" "$report/all-sources.xml"
+adb exec-out screencap -p > "$report/all-sources.png"
+tap_label "$report/window.xml" '管理文件夹'
+for _ in $(seq 1 8); do
+  if ui_state && grep -Fq '从扫描结果排除' "$report/window.xml"; then break; fi
+  sleep 1
+done
+cp "$report/window.xml" "$report/folder-sheet.xml"
+adb exec-out screencap -p > "$report/folder-sheet.png"
+read -r skip_x skip_y < <(python3 - "$report/window.xml" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+rows = [(node.get("text",""), list(map(int, re.findall(r"\d+", node.get("bounds","")))))
+        for node in ET.parse(sys.argv[1]).iter("node")]
+label = next(b for name,b in rows if name.endswith("/Download/Skip"))
+x1,y1,x2,y2 = min((b for name,b in rows if name == "排除" and b[1] >= label[3]), key=lambda b:b[1])
+print((x1+x2)//2, (y1+y2)//2)
+PY
+)
+adb shell input tap "$skip_x" "$skip_y"
+library_has 'Downloads · 仅本层' '全部 1'
+adb shell am force-stop "$package"
+adb shell am start -W -n "$activity" > "$report/relaunch.txt"
+library_has 'Downloads · 仅本层' '全部 1'
+scan_all
+library_has '全部网页 · 共享存储' '全部 3'
+cp "$report/window.xml" "$report/excluded-after-restart.xml"
+adb shell input keyevent 4
+library_has "$fixture_title" '全部 1'
+echo 'PASS shallow Downloads, recursive full storage, persisted exclusion, return to Downloads' | tee -a "$report/checks.txt"
+adb shell 'rm -f /sdcard/Download/Skip/page.html /sdcard/Download/SkipExtra/page.html /sdcard/Documents/CI-Pages/page.html'
 adb shell rm -f "$fixture_path"
 printf '<!doctype html><html><head><meta charset="UTF-8"><title>增量新网页</title></head><body>保留中文</body></html>\n' > "$tmp/increment.html"
 adb push "$tmp/increment.html" /sdcard/Download/ci-increment.html
@@ -221,7 +268,7 @@ import io, sys, tarfile
 body = b'Ordinary text, not a website.\n' + b'x' * 4070
 with tarfile.open(sys.argv[1], 'w:gz') as archive:
     for index in range(800):
-        info = tarfile.TarInfo(f'ci-progress-{index // 1000:02d}/item-{index:05d}.txt')
+        info = tarfile.TarInfo(f'ci-progress-{index:05d}.txt')
         info.size = len(body)
         archive.addfile(info, io.BytesIO(body))
 PY
