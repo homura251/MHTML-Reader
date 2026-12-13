@@ -320,6 +320,25 @@ adb shell 'rm -f /sdcard/Download/Skip/page.html /sdcard/Download/SkipExtra/page
 adb shell rm -f "$fixture_path"
 printf '<!doctype html><html><head><meta charset="UTF-8"><title>增量新网页</title></head><body>保留中文</body></html>\n' > "$tmp/increment.html"
 adb push "$tmp/increment.html" /sdcard/Download/ci-increment.html
+# Only the wide scan sees the external A -> B change. Back and a cold launch
+# must both reflect it, even though neither one re-scans Downloads.
+scan_all
+library_has '全部网页 · 共享存储' '全部 1'
+grep -Fq '增量新网页' "$report/window.xml"
+adb shell input keyevent 4
+library_has '增量新网页' '全部 1'
+grep -Fq 'Downloads · 仅本层' "$report/window.xml"
+cp "$report/window.xml" "$report/wide-then-back.xml"
+adb shell am force-stop "$package"
+adb shell am start -W -n "$activity" > "$report/wide-then-relaunch.txt"
+library_has '增量新网页' '全部 1'
+grep -Fq 'Downloads · 仅本层' "$report/window.xml"
+cp "$report/window.xml" "$report/wide-then-relaunch.xml"
+echo 'PASS full scan refreshes changed Downloads on Back and process restart' | tee -a "$report/checks.txt"
+adb push "$tmp/ci-extensionless-archive" "$fixture_path"
+tap_label "$report/window.xml" '扫描 Downloads'
+library_has "$fixture_title" '全部 2'
+adb shell rm -f "$fixture_path"
 tap_label "$report/window.xml" '扫描 Downloads'
 library_has '增量新网页' '全部 1'
 if grep -Fq "$fixture_title" "$report/window.xml" || grep -Eq 'ci-not-a-webpage|Decoy page' "$report/window.xml"; then
@@ -338,13 +357,14 @@ cp "$report/window.xml" "$report/empty.xml"
 adb exec-out screencap -p > "$report/empty-light.png"
 echo 'PASS explicit empty-directory rescan clears old entries' | tee -a "$report/checks.txt"
 
-# Populate enough ordinary decoys to expose the normal transitional UI on video.
+# A fast runner can finish 800 small files in just one partial frame. Use a
+# real larger workload, not an app delay or a weaker wave assertion.
 # Same-size non-HTML files never change the app's parsing or timing behavior.
 python3 - "$tmp/progress-fixtures.tar.gz" <<'PY'
 import io, sys, tarfile
 body = b'Ordinary text, not a website.\n' + b'x' * 4070
 with tarfile.open(sys.argv[1], 'w:gz') as archive:
-    for index in range(800):
+    for index in range(3200):
         info = tarfile.TarInfo(f'ci-progress-{index:05d}.txt')
         info.size = len(body)
         archive.addfile(info, io.BytesIO(body))
@@ -371,9 +391,9 @@ if python3 .github/scripts/assert-scan-progress-frame.py "$report/progress-scan.
 else
   echo 'FAIL could not prove both scan progress shapes from the device recording' | tee -a "$report/checks.txt"
 fi
-library_has '已检查 800 个文件' '全部 0'
+library_has '已检查 3200 个文件' '全部 0'
 cp "$report/window.xml" "$report/large-complete.xml"
-echo 'PASS scanned all 800 ordinary files without indexing them' | tee -a "$report/checks.txt"
+echo 'PASS scanned all 3200 ordinary files without indexing them' | tee -a "$report/checks.txt"
 
 # Simulate Android's reduced-motion setting and verify that the same optimized
 # APK still handles a real scan and reader entry in night mode. These checks
@@ -382,7 +402,7 @@ adb shell settings put global animator_duration_scale 0
 adb shell settings put global transition_animation_scale 0
 adb shell settings put global window_animation_scale 0
 adb shell cmd uimode night yes >/dev/null
-adb shell 'for folder in /sdcard/Download/ci-progress-*; do rm -rf "$folder"; done'
+adb shell 'rm -f /sdcard/Download/ci-progress-*.txt'
 adb push "$tmp/ci-extensionless-archive" "$fixture_path"
 library_has '还没有发现离线网页' '全部 0'
 tap_label "$report/window.xml" '扫描 Downloads'

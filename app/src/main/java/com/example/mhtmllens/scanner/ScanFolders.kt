@@ -37,7 +37,8 @@ internal fun discoverLocalFiles(
     recursive: Boolean,
     rules: ScanRules,
     checkActive: () -> Unit,
-    onSkipped: () -> Unit,
+    onSkipped: (File) -> Unit,
+    onListed: (File) -> Unit = {},
     onFile: (File, BasicFileAttributes) -> Unit
 ) {
     val pending = ArrayDeque<File>()
@@ -53,18 +54,19 @@ internal fun discoverLocalFiles(
         }
         if (children == null) {
             if (dir == root) throw IOException("无法访问 " + root.name)
-            onSkipped()
+            onSkipped(dir)
             continue
         }
+        onListed(dir)
         for (file in children) {
             checkActive()
             val attrs = try {
                 Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
             } catch (_: IOException) {
-                onSkipped()
+                onSkipped(file)
                 continue
             } catch (_: SecurityException) {
-                onSkipped()
+                onSkipped(file)
                 continue
             }
             if (attrs.isDirectory) {

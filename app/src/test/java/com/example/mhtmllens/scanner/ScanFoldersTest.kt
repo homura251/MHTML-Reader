@@ -42,6 +42,22 @@ class ScanFoldersTest {
         assertEquals(5, discover(root, true, rules.remove(skip, true)).size)
     }
 
+    @Test fun anEmptyDirectoryIsObservedButExcludedAndUnvisitedOnesAreNot() {
+        val root = temp.newFolder("root")
+        val downloads = File(root, "Download").apply { mkdir() }
+        fun listed(recursive: Boolean, rules: ScanRules): Set<File> {
+            val result = mutableSetOf<File>()
+            discoverLocalFiles(
+                root, recursive, rules, {}, { error("unexpected skip") }, { result.add(it) }
+            ) { _, _ -> error("directories are empty") }
+            return result
+        }
+        val skip = ScanFolder("content://one", "Download", downloads.path)
+        assertEquals(setOf(root, downloads), listed(true, ScanRules()))
+        assertEquals(setOf(root), listed(false, ScanRules()))
+        assertEquals(setOf(root), listed(true, ScanRules(excluded = listOf(skip))))
+    }
+
     @Test fun nestedFoldersBeyondOldDepthLimitAndLinks() {
         val root = temp.newFolder("root")
         var folder = root

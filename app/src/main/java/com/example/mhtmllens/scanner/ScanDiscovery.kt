@@ -15,7 +15,8 @@ import kotlin.coroutines.cancellation.CancellationException
 internal data class Candidate(
     val stamp: FileFingerprint,
     val access: ArchiveAccess,
-    val locator: String
+    val locator: String,
+    val inDownloads: Boolean
 ) {
     val itemId: String get() = if (access == ArchiveAccess.FILE) "file:" + locator else stamp.path
 }
@@ -39,6 +40,10 @@ internal class ScanDiscovery(
     var skipped = 0
         private set
     private var readable = 0
+    // Only a successful listing of the directory itself (even when empty)
+    // allows a wide scan to replace the shallow startup index.
+    var listedDownloads = false
+        private set
 
     fun collect(scope: ScanScope, canReadStorage: Boolean, selected: ScanFolder?) {
         val trees = selected?.let(::listOf) ?: rules.included
@@ -81,11 +86,21 @@ internal class ScanDiscovery(
     }
 
     private fun raw(root: File, recursive: Boolean) {
-        discoverLocalFiles(root, recursive, rules, checkActive, { skipped++ }) { file, attrs ->
+        var listed = false
+        var incomplete = false
+        discoverLocalFiles(
+            root, recursive, rules, checkActive,
+            onSkipped = { file ->
+                skipped++
+                if (file.parentFile == locations.downloads) incomplete = true
+            },
+            onListed = { if (it == locations.downloads) listed = true }
+        ) { file, attrs ->
             val path = file.absolutePath
             val stamp = FileFingerprint(path, attrs.size(), attrs.lastModifiedTime().toMillis(), file.name)
-            queue[path] = Candidate(stamp, ArchiveAccess.FILE, path)
+            queue[path] = Candidate(stamp, ArchiveAccess.FILE, path, file.parentFile == locations.downloads)
         }
+        if (listed && !incomplete) listedDownloads = true
     }
 
     private fun tree(folder: ScanFolder, recursive: Boolean) {
@@ -105,11 +120,13 @@ internal class ScanDiscovery(
         val pending = ArrayDeque<Pair<String, String?>>()
         pending.add(rootId to folder.localPath)
         val visited = mutableSetOf<String>()
+        var listed = false
         while (pending.isNotEmpty()) {
             checkActive()
             val (id, parent) = pending.removeLast()
             if (!visited.add(id) || exclusions.any { it.second == id } ||
                 parent?.let(rules::blocks) == true) continue
+            val inDownloads = parent == locations.downloads.absolutePath
             val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
             val cursor = resolver.query(children, COLUMNS, null, null, null)
                 ?: throw IOException("无法读取文件夹")
@@ -141,13 +158,15 @@ internal class ScanDiscovery(
                         if (modifiedColumn >= 0 && !it.isNull(modifiedColumn)) it.getLong(modifiedColumn) else 0L,
                         name
                     )
-                    queue[identity] = Candidate(stamp, ArchiveAccess.CONTENT, uri)
+                    queue[identity] = Candidate(stamp, ArchiveAccess.CONTENT, uri, inDownloads)
                 }
                 if (it.extras.getBoolean(DocumentsContract.EXTRA_LOADING)) {
                     throw IOException("文件夹尚未加载完成")
                 }
             }
+            if (inDownloads) listed = true
         }
+        if (listed) listedDownloads = true
     }
 
     private companion object {

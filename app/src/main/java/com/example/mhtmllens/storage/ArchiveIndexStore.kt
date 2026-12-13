@@ -19,7 +19,8 @@ data class ArchiveIndexSnapshot(
     val archives: List<ArchiveItem> = emptyList(),
     val fingerprints: Map<String, FileFingerprint> = emptyMap(),
     val lastDownloadsScanMillis: Long = 0L,
-    val treeFiles: Map<String, Set<String>> = emptyMap()
+    val treeFiles: Map<String, Set<String>> = emptyMap(),
+    val filesChecked: Int = fingerprints.size
 )
 
 class ArchiveIndexStore(context: Context, wide: Boolean = false) {
@@ -95,7 +96,8 @@ class ArchiveIndexStore(context: Context, wide: Boolean = false) {
                 fingerprints = fingerprints,
                 lastDownloadsScanMillis = if (current && root.optInt("version") >= 4)
                     root.optLong("lastDownloadsScanMillis", 0L) else 0L,
-                treeFiles = trees
+                treeFiles = trees,
+                filesChecked = root.optInt("filesChecked", fingerprints.size)
             )
         }.getOrElse {
             ArchiveIndexSnapshot()
@@ -107,6 +109,7 @@ class ArchiveIndexStore(context: Context, wide: Boolean = false) {
             .put("version", 4)
             .put("detectorVersion", DETECTOR_VERSION)
             .put("lastDownloadsScanMillis", snapshot.lastDownloadsScanMillis)
+            .put("filesChecked", snapshot.filesChecked)
 
         val archives = JSONArray()
         snapshot.archives.forEach { item ->

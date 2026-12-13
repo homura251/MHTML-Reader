@@ -29,7 +29,8 @@ class ArchiveScanner(private val context: Context) {
         val items: List<ArchiveItem>,
         val filesChecked: Int,
         val fingerprints: Map<String, FileFingerprint> = emptyMap(),
-        val skipped: Int = 0
+        val skipped: Int = 0,
+        val downloads: ArchiveIndexSnapshot? = null
     )
 
     data class Progress(val checked: Int, val total: Int) {
@@ -51,15 +52,20 @@ class ArchiveScanner(private val context: Context) {
         onProgress: (Progress) -> Unit
     ): ScanResult = withContext(Dispatchers.IO) {
         val discovery = ScanDiscovery(context, StorageLocations(context), rules) { ensureActive() }
-        discovery.collect(scope, canReadStorage(), selected)
+        val storageAccess = canReadStorage()
+        discovery.collect(scope, storageAccess, selected)
         val pass = ScanPass(
             previous, discovery.candidates.size, onProgress,
             if (scope == ScanScope.DOWNLOADS) Int.MAX_VALUE else MAX_WIDE_NEGATIVE_STAMPS
         )
         val fingerprints = linkedMapOf<String, FileFingerprint>()
+        var refreshDownloads = scope != ScanScope.DOWNLOADS && discovery.listedDownloads
+        val directIds = hashSetOf<String>()
+        val directStamps = linkedMapOf<String, FileFingerprint>()
         for (candidate in discovery.candidates) {
             ensureActive()
             val (stamp, access, locator) = candidate
+            val failedBefore = pass.failed
             pass.check(
                 stamp = stamp,
                 itemId = candidate.itemId,
@@ -75,14 +81,29 @@ class ArchiveScanner(private val context: Context) {
                     }
                 }
             )
+            if (refreshDownloads && candidate.inDownloads) {
+                if (pass.failed != failedBefore) refreshDownloads = false
+                directIds.add(candidate.itemId)
+                fingerprints[stamp.path]?.let { directStamps[stamp.path] = it }
+            }
         }
+        if (storageAccess && !canReadStorage()) throw IOException("存储权限已更改，请重新扫描")
         // Never replace a good index with an apparent empty scan when access disappeared.
         if (pass.checked > 0 && pass.failed == pass.checked) throw IOException("文件无法读取，请检查授权")
+        val items = pass.found.sortedByDescending { it.modifiedMillis }
+        val downloads = when {
+            scope == ScanScope.DOWNLOADS -> ArchiveIndexSnapshot(items, fingerprints, filesChecked = pass.checked)
+            refreshDownloads -> ArchiveIndexSnapshot(
+                items.filter { it.id in directIds }, directStamps, filesChecked = directIds.size
+            )
+            else -> null
+        }
         ScanResult(
-            items = pass.found.sortedByDescending { it.modifiedMillis },
+            items = items,
             filesChecked = pass.checked,
             fingerprints = fingerprints,
-            skipped = discovery.skipped + pass.failed
+            skipped = discovery.skipped + pass.failed,
+            downloads = downloads
         )
     }
 

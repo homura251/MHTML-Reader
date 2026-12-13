@@ -85,7 +85,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     openedFiles = manualFiles(),
                     rules = rules,
                     ready = true,
-                    filesChecked = if (snapshot.lastDownloadsScanMillis > 0L) snapshot.fingerprints.size else 0
+                    filesChecked = if (snapshot.lastDownloadsScanMillis > 0L) snapshot.filesChecked else 0
                 )
             }
             indexReady.complete(Unit)
@@ -151,15 +151,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _ui.update { it.copy(scanProgress = progress) }
                 }
                 ensureActive()
-                if (direct) {
-                    // Preserve new direct opens that raced the discovery pass.
-                    snapshot = ArchiveIndexSnapshot(
-                        archives = (scan.items + manualFiles()).distinctBy { it.id },
-                        fingerprints = scan.fingerprints,
+                scan.downloads?.let { downloads ->
+                    // Keep Back and the next cold launch in sync with an authoritative
+                    // full scan. Also retain direct opens that raced discovery.
+                    snapshot = downloads.copy(
+                        archives = (downloads.archives + manualFiles()).distinctBy { it.id },
                         lastDownloadsScanMillis = System.currentTimeMillis()
                     )
                     persistSnapshot()
-                } else {
+                }
+                if (!direct) {
                     wideWrites.trySend(ArchiveIndexSnapshot(scan.items, scan.fingerprints))
                 }
                 _ui.update {
@@ -186,7 +187,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 scope = ScanScope.DOWNLOADS,
                 archives = downloadsOnly(it.rules),
-                filesChecked = if (snapshot.lastDownloadsScanMillis > 0L) snapshot.fingerprints.size else 0
+                filesChecked = if (snapshot.lastDownloadsScanMillis > 0L) snapshot.filesChecked else 0
             )
         }
     }
