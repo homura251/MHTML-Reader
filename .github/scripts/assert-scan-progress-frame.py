@@ -85,17 +85,14 @@ def expected_y(xml):
 
     nodes = list(ET.parse(xml).iter("node"))
     viewport = max((b[3] for n in nodes if len(b := bounds(n)) == 4), default=HEIGHT)
-    button = next(
+    # The active track sits below the count row and one changing status line.
+    # Its action is now in the top bar, so it is not a vertical landmark.
+    summary = next(
         n for n in nodes
-        if "扫描 Downloads" in (n.get("text"), n.get("content-desc"))
-        and len(bounds(n)) == 4
+        if n.get("text") == "文件夹 0 · 本层网页 0" and len(bounds(n)) == 4
     )
-    base = round(bounds(button)[1] * HEIGHT / viewport)
-    heading = next((n for n in nodes if n.get("text") == "0 个离线网页" and len(bounds(n)) == 4), None)
-    # Progress is between the summary title and the scan control. Bound the
-    # search to that card while permitting the changing subtitle to reflow.
-    start = round(bounds(heading)[3] * HEIGHT / viewport) + 10 if heading is not None else base - 75
-    return range(max(18, start), min(HEIGHT - 18, base + 45))
+    base = round(bounds(summary)[3] * HEIGHT / viewport)
+    return range(max(18, base + 6), min(HEIGHT - 18, base + 106))
 
 
 def main():

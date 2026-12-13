@@ -378,27 +378,7 @@ tap '刷新当前目录'
 wait "$recording"
 adb pull /sdcard/mhtml-progress.mp4 "$report/progress-scan.mp4"
 visual_ok=false
-# The previous page put the progress bar above the scan button. It now sits
-# below the summary. Replace only that vertical search window, not the frame
-# detector, FPS, horizontal geometry, shape thresholds or ordering assertion.
-if python3 - "$report/progress-scan.mp4" "$report/progress-start.xml" "$report" <<'PY'
-import importlib.util, re, sys, xml.etree.ElementTree as ET
-
-spec = importlib.util.spec_from_file_location("geometry", ".github/scripts/assert-scan-progress-frame.py")
-geometry = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(geometry)
-nodes = list(ET.parse(sys.argv[2]).iter("node"))
-
-def bottom(node):
-    return int(re.findall(r"\d+", node.get("bounds", ""))[3])
-
-viewport = max(map(bottom, nodes))
-summary = next(n for n in nodes if n.get("text") == "文件夹 0 · 本层网页 0")
-y = round(bottom(summary) * geometry.HEIGHT / viewport)
-geometry.expected_range = range(max(18, y + 6), min(geometry.HEIGHT - 18, y + 106))
-geometry.main()
-PY
-then
+if python3 .github/scripts/assert-scan-progress-frame.py "$report/progress-scan.mp4" "$report/progress-start.xml" "$report"; then
   visual_ok=true
   echo 'PASS observed an unfilled straight discovery track and an intermediate wave with a straight remainder' | tee -a "$report/checks.txt"
 else
