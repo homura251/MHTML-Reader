@@ -90,129 +90,266 @@ if [[ "$storage_ready" != true ]]; then
 fi
 adb push "$tmp/ci-extensionless-archive" "$fixture_path"
 adb push "$tmp/ci-not-a-webpage.log" "$decoy_path"
-adb shell appops set --uid "$package" MANAGE_EXTERNAL_STORAGE allow
-adb shell am force-stop "$package"
-adb logcat -c
-adb shell am start -W -n "$activity" | tee "$report/launch.txt"
-grep -q 'Status: ok' "$report/launch.txt"
+
+# All fixtures live on the disposable Android 35 emulator, never in the app.
+# The direct siblings deliberately share a prefix; only one will be excluded.
+adb shell 'mkdir -p /sdcard/Download/Skip /sdcard/Download/SkipExtra/GrantedChild /sdcard/Documents/CI-Pages'
+add_page() {
+  printf '<!doctype html><html><head><meta charset="UTF-8"><title>%s</title></head><body>网页</body></html>\n' "$2" > "$tmp/page.html"
+  adb push "$tmp/page.html" "/sdcard/$1/page.html"
+}
+add_page Download/Skip LocalArticle
+add_page Download/SkipExtra/GrantedChild SiblingArticle
+add_page Documents/CI-Pages ExternalArticle
+
+# UI text and accessibility descriptions are matched as whole labels. A
+# substring lookup would tap SkipExtra for Skip or the exclusion icon for a row.
+window="$report/window.xml"
+ui_labels() {
+  python3 - "$window" "$@" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+
+try:
+    nodes = list(ET.parse(sys.argv[1]).iter("node"))
+except ET.ParseError:
+    sys.exit(1)  # The foreground window changed during the dump.
+labels = {}
+for node in nodes:
+    bounds = list(map(int, re.findall(r"\d+", node.get("bounds", ""))))
+    if len(bounds) != 4 or bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+        continue
+    for attr in ("text", "content-desc"):
+        name = node.get(attr, "").strip().casefold()
+        if name:
+            labels.setdefault(name, bounds)
+if sys.argv[2] == "center":
+    bounds = labels.get(sys.argv[3].casefold())
+    if not bounds:
+        sys.exit(1)
+    left, top, right, bottom = bounds
+    print((left + right) // 2, (top + bottom) // 2)
+else:
+    for expected in sys.argv[3:]:
+        absent = expected.startswith("!")
+        present = expected.removeprefix("!").casefold() in labels
+        if present == absent:
+            sys.exit(1)
+PY
+}
+
+tap() {
+  local x y
+  if ! read -r x y < <(ui_labels center "$1"); then
+    echo "No visible control: $1" >&2
+    return 1
+  fi
+  adb shell input tap "$x" "$y"
+}
 
 ui_state() {
-  adb shell rm -f /sdcard/mhtml-ci-window.xml
-  adb shell uiautomator dump /sdcard/mhtml-ci-window.xml > "$report/dump.log" 2>&1 &&
-    adb exec-out cat /sdcard/mhtml-ci-window.xml > "$report/window.xml"
+  adb shell rm -f /sdcard/mhtml-ci-window.xml || return 1
+  adb shell uiautomator dump /sdcard/mhtml-ci-window.xml > "$report/dump.log" 2>&1 || return 1
+  adb exec-out cat /sdcard/mhtml-ci-window.xml > "$window" || return 1
+  # Pixel Launcher can ANR during emulator boot. Never acknowledge a Reader ANR.
+  if grep -Fq "Pixel Launcher isn't responding" "$window" && grep -Fq 'package="android"' "$window"; then
+    cp "$window" "$report/launcher-anr.xml"
+    tap 'Wait' || return 1
+    return 1
+  fi
+  if grep -Fq "MHTML Reader isn't responding" "$window"; then
+    echo 'MHTML Reader is not responding' >&2
+    exit 1
+  fi
 }
 
-seen_library=false
-for _ in $(seq 1 16); do
-  if ui_state && grep -Fq "$fixture_title" "$report/window.xml"; then
-    seen_library=true
-    break
-  fi
-  sleep 2
-done
-[[ "$seen_library" == true ]]
-cp "$report/window.xml" "$report/library.xml"
-grep -Fq '全部 1' "$report/library.xml"
-grep -Eq '已检查 ([2-9]|[1-9][0-9]+) 个文件' "$report/library.xml"
-if grep -Eq 'ci-not-a-webpage|Decoy page' "$report/library.xml"; then
-  echo 'A non-web log was indexed as a page' >&2
-  exit 1
-fi
-adb shell pidof "$package" | tee "$report/pid.txt" | grep -Eq '[0-9]+'
-adb exec-out screencap -p > "$report/library-light.png"
-
-read -r tap_x tap_y < <(python3 - "$report/library.xml" "$fixture_title" <<'PY'
-import re
-import sys
-import xml.etree.ElementTree as ET
-tree = ET.parse(sys.argv[1])
-matches = [node for node in tree.iter('node') if any(sys.argv[2] in node.get(key, '') for key in ('text', 'content-desc'))]
-for node in matches:
-    bounds = [int(v) for v in re.findall(r'\d+', node.get('bounds', ''))]
-    if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
-        print((bounds[0]+bounds[2])//2, (bounds[1]+bounds[3])//2)
-        break
-else:
-    raise SystemExit('Visible fixture has no actionable screen location')
-PY
-)
-adb shell input tap "$tap_x" "$tap_y"
-
-seen_reader=false
-for _ in $(seq 1 12); do
-  if ui_state && grep -Fq '阅读设置' "$report/window.xml"; then
-    seen_reader=true
-    break
-  fi
-  sleep 2
-done
-[[ "$seen_reader" == true ]]
-cp "$report/window.xml" "$report/reader.xml"
-adb exec-out screencap -p > "$report/reader-light.png"
-adb shell pidof "$package" | grep -Eq '[0-9]+'
-adb logcat -d -b crash > "$report/crash.log"
-if grep -Fq "Process: $package," "$report/crash.log"; then
-  echo 'The optimized APK crashed during smoke testing' >&2
-  exit 1
-fi
-printf '%s\n' 'PASS optimized APK cold launch, archive scan, false-positive check, and reader entry' | tee "$report/checks.txt"
-
-# Additional scenarios use only files and device settings on this disposable emulator.
-# No app-side fixture, artificial wait, or debug-only code is injected.
-tap_label() {
-  local xml="$1" name="$2" tap_x tap_y
-  read -r tap_x tap_y < <(python3 - "$xml" "$name" <<'PY'
-import re, sys, xml.etree.ElementTree as ET
-for node in ET.parse(sys.argv[1]).iter("node"):
-    if not any(sys.argv[2] in (node.get(key) or "") for key in ("text", "content-desc")):
-        continue
-    bounds = [int(value) for value in re.findall(r"\d+", node.get("bounds", ""))]
-    if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
-        print((bounds[0]+bounds[2])//2, (bounds[1]+bounds[3])//2)
-        break
-else:
-    raise SystemExit(f"No visible control: {sys.argv[2]}")
-PY
-  )
-  adb shell input tap "$tap_x" "$tap_y"
-}
-
-library_has() {
-  local first="$1" second="$2"
-  for _ in $(seq 1 16); do
-    if ui_state && grep -Fq "$first" "$report/window.xml" &&
-       grep -Fq "$second" "$report/window.xml" &&
-       grep -Fq '扫描 Downloads' "$report/window.xml"; then
-      return 0
-    fi
+expect() {
+  local attempt
+  for attempt in $(seq 1 12); do
+    if ui_state && ui_labels check "$@"; then return 0; fi
     sleep 1
   done
-  echo "Expected library text not found: $first / $second" >&2
+  echo "Expected foreground labels (prefix ! means absent): $*" >&2
   return 1
 }
 
+capture() {
+  cp "$window" "$report/$1.xml"
+  adb exec-out screencap -p > "$report/$1.png"
+}
+
+launch() {
+  adb shell am force-stop "$package"
+  adb shell appops set --uid "$package" MANAGE_EXTERNAL_STORAGE "$1"
+  adb shell am start -W -n "$activity" > "$report/$2.txt"
+  grep -q 'Status: ok' "$report/$2.txt"
+}
+
+folder() {
+  local title="$1" dirs="$2" pages="$3"
+  shift 3
+  expect "$title" "文件夹 $dirs · 本层网页 $pages" '刷新当前目录' '!取消扫描' "$@"
+}
+
+scan_all() {
+  tap '扫描全部'
+  expect '开始扫描'
+  tap '开始扫描'
+  local total="$1"
+  shift
+  expect '全部网页' "已找到 $total 个网页" '!取消扫描' "$@"
+}
+
+adb logcat -c
+launch deny first-run-launch
+expect '选择网页来源' '设置所有文件访问' '选择文件夹' '打开文件' '!还没有发现离线网页' "!$fixture_title"
+capture first-run
+echo 'PASS first launch offers limited folder and single-file access without a false empty state' | tee "$report/checks.txt"
+
+# No refresh, broad scan, or folder picker is used on the first trip down the tree.
+launch allow launch
+folder Downloads 2 1 Skip SkipExtra "$fixture_title" '已检查 2 个文件' '管理文件夹' '搜索网页' \
+  '!LocalArticle' '!SiblingArticle' '!ExternalArticle' '!GrantedChild' '!Decoy page' '!ci-not-a-webpage.log'
+adb shell pidof "$package" | tee "$report/pid.txt" | grep -Eq '[0-9]+'
+capture library-light
+cp "$window" "$report/library.xml"
+# Created AFTER Downloads is visible, so a pre-built recursive index cannot pass.
+adb shell mkdir -p /sdcard/Download/Skip/Deep
+add_page Download/Skip/Deep DeepArticle
+tap Skip
+folder Skip 1 1 Deep LocalArticle '返回上一级' '!DeepArticle' '!SkipExtra' "!$fixture_title"
+capture opened-child
+tap Deep
+folder Deep 0 1 DeepArticle '!LocalArticle' '!SiblingArticle'
+capture opened-grandchild
 adb shell input keyevent 4
-library_has "$fixture_title" '全部 1'
+folder Skip 1 1 Deep LocalArticle '!DeepArticle'
+capture back-to-child
+tap '返回上一级'
+folder Downloads 2 1 Skip SkipExtra "$fixture_title" '!LocalArticle' '!DeepArticle'
+capture back-to-downloads
+echo 'PASS Downloads → child → newly added grandchild and both Back controls with no manual scans' | tee -a "$report/checks.txt"
+
+tap "$fixture_title"
+expect '阅读设置'
+capture reader-light
+cp "$window" "$report/reader.xml"
+adb shell input keyevent 4
+folder Downloads 2 1 Skip SkipExtra "$fixture_title"
+echo 'PASS automatic shallow scan, extensionless archive, decoy rejection and reader return' | tee -a "$report/checks.txt"
+
+# A full-device scan is optional. Starting it inside a child must not lose that
+# child's place in the directory stack when the flat results are dismissed.
+tap Skip
+folder Skip 1 1 Deep LocalArticle
+scan_all 5 DeepArticle ExternalArticle
+capture all-sources
+adb shell input keyevent 4
+folder Skip 1 1 Deep LocalArticle '!DeepArticle' '!ExternalArticle'
+capture back-from-full
+adb shell input keyevent 4
+folder Downloads 2 1 Skip SkipExtra "$fixture_title"
+tap '排除：Skip'
+folder Downloads 1 1 SkipExtra "$fixture_title" '!Skip' '!排除：Skip'
+capture excluded
+launch allow relaunch
+folder Downloads 1 1 SkipExtra "$fixture_title" '!Skip' '!排除：Skip'
+scan_all 3 ExternalArticle SiblingArticle '!LocalArticle' '!DeepArticle'
+capture excluded-after-restart
+adb shell input keyevent 4
+folder Downloads 1 1 SkipExtra "$fixture_title" '!Skip'
+echo 'PASS optional full scan, return to nested folder and durable subtree exclusion without prefix collisions' | tee -a "$report/checks.txt"
+
+# A folder containing only a subfolder is navigable, not an empty result.
+verify_parent() {
+  folder SkipExtra 1 0 GrantedChild '!SiblingArticle' '!还没有发现离线网页'
+}
+verify_leaf() {
+  tap GrantedChild
+  folder GrantedChild 0 1 SiblingArticle '!LocalArticle' '!DeepArticle' "!$fixture_title"
+}
+tap SkipExtra
+verify_parent
+capture folders-only
+verify_leaf
+adb shell input keyevent 4
+verify_parent
+adb shell input keyevent 4
+folder Downloads 1 1 SkipExtra "$fixture_title" '!Skip'
+echo 'PASS directory-only level and sibling navigation with an excluded same-prefix folder' | tee -a "$report/checks.txt"
+
+# Exercise a real tree grant through DocumentsUI. On a fresh emulator the
+# picker starts at either the shared volume or its Download directory.
+tap '管理文件夹'
+expect '添加文件夹' '排除文件夹' '打开文件' '取消排除：Skip'
+capture folder-sheet
+tap '添加文件夹'
+for _ in $(seq 1 10); do
+  if ui_state && grep -Fq '.documentsui"' "$window"; then
+    if ui_labels check SkipExtra; then break; fi
+    if ui_labels check Download Documents; then
+      tap Download
+      break
+    fi
+  fi
+  sleep 1
+done
+expect SkipExtra '!管理文件夹'
+tap SkipExtra
+expect GrantedChild 'Use this folder'
+tap 'Use this folder'
+expect Allow
+tap Allow
+verify_parent
+capture saf-selected
+verify_leaf
+capture saf-child
+launch allow saf-relaunch
+folder Downloads 1 1 SkipExtra "$fixture_title" '!Skip'
+tap '管理文件夹'
+expect '打开：SkipExtra' '取消排除：Skip'
+capture persisted-folders
+tap '打开：SkipExtra'
+verify_parent
+scan_all 3 ExternalArticle SiblingArticle '!LocalArticle' '!DeepArticle'
+capture deduplicated
+echo 'PASS DocumentsUI, direct selection, child browsing, persistent reopening and raw/SAF deduplication' | tee -a "$report/checks.txt"
+
+# With the broad grant revoked, no stale Downloads page or arbitrary sibling
+# should remain. Browsing the one authorized tree must not need a full scan.
+launch deny saf-only-launch
+expect Downloads SkipExtra '!Skip' "!$fixture_title" '!ExternalArticle' '!取消扫描'
+capture saf-only-home
+tap SkipExtra
+verify_parent
+verify_leaf
+capture saf-only-child
+scan_all 1 SiblingArticle "!$fixture_title" '!ExternalArticle'
+capture saf-only
+echo 'PASS permission downgrade hides inaccessible pages; browsing and full scan stay in the granted tree' | tee -a "$report/checks.txt"
+
+launch allow restore-launch
+folder Downloads 1 1 SkipExtra "$fixture_title" '!Skip'
+# Remove only the files and directories this script created on the emulator.
+adb shell 'rm -f /sdcard/Download/Skip/Deep/page.html /sdcard/Download/Skip/page.html /sdcard/Download/SkipExtra/GrantedChild/page.html /sdcard/Documents/CI-Pages/page.html'
+adb shell 'rmdir /sdcard/Download/Skip/Deep /sdcard/Download/Skip /sdcard/Download/SkipExtra/GrantedChild /sdcard/Download/SkipExtra /sdcard/Documents/CI-Pages'
 adb shell rm -f "$fixture_path"
 printf '<!doctype html><html><head><meta charset="UTF-8"><title>增量新网页</title></head><body>保留中文</body></html>\n' > "$tmp/increment.html"
 adb push "$tmp/increment.html" /sdcard/Download/ci-increment.html
-tap_label "$report/window.xml" '扫描 Downloads'
-library_has '增量新网页' '全部 1'
-if grep -Fq "$fixture_title" "$report/window.xml" || grep -Eq 'ci-not-a-webpage|Decoy page' "$report/window.xml"; then
-  echo 'Incremental rescan retained a removed archive or indexed the decoy' >&2
-  exit 1
-fi
-cp "$report/window.xml" "$report/incremental.xml"
-adb exec-out screencap -p > "$report/incremental-light.png"
-echo 'PASS incremental add/remove with cached folder state' | tee -a "$report/checks.txt"
+tap '刷新当前目录'
+folder Downloads 0 1 '增量新网页' "!$fixture_title" '!Decoy page' '!ci-not-a-webpage.log' '!SkipExtra'
+capture incremental-light
+cp "$window" "$report/incremental.xml"
+launch allow incremental-relaunch
+folder Downloads 0 1 '增量新网页' "!$fixture_title" '!SkipExtra'
+echo 'PASS incremental replace, removal of a granted directory and cold relaunch' | tee -a "$report/checks.txt"
 
 adb shell rm -f /sdcard/Download/ci-increment.html "$decoy_path"
 [[ -z "$(adb shell 'find /sdcard/Download -type f -print -quit' | tr -d '\r')" ]]
-tap_label "$report/window.xml" '扫描 Downloads'
-library_has '还没有发现离线网页' '全部 0'
-cp "$report/window.xml" "$report/empty.xml"
-adb exec-out screencap -p > "$report/empty-light.png"
-echo 'PASS explicit empty-directory rescan clears old entries' | tee -a "$report/checks.txt"
+tap '刷新当前目录'
+folder Downloads 0 0 '还没有发现离线网页'
+capture empty-light
+cp "$window" "$report/empty.xml"
+echo 'PASS explicit empty-directory refresh clears old entries' | tee -a "$report/checks.txt"
 
 # Populate enough ordinary decoys to expose the normal transitional UI on video.
 # Same-size non-HTML files never change the app's parsing or timing behavior.
@@ -220,8 +357,8 @@ python3 - "$tmp/progress-fixtures.tar.gz" <<'PY'
 import io, sys, tarfile
 body = b'Ordinary text, not a website.\n' + b'x' * 4070
 with tarfile.open(sys.argv[1], 'w:gz') as archive:
-    for index in range(800):
-        info = tarfile.TarInfo(f'ci-progress-{index // 1000:02d}/item-{index:05d}.txt')
+    for index in range(3200):
+        info = tarfile.TarInfo(f'ci-progress-{index:05d}.txt')
         info.size = len(body)
         archive.addfile(info, io.BytesIO(body))
 PY
@@ -231,13 +368,13 @@ adb shell settings put global animator_duration_scale 1
 adb shell settings put global transition_animation_scale 1
 adb shell settings put global window_animation_scale 1
 # Take control coordinates from the real accessibility hierarchy before recording.
-library_has '还没有发现离线网页' '全部 0'
+folder Downloads 0 0 '还没有发现离线网页'
 cp "$report/window.xml" "$report/progress-start.xml"
 adb shell rm -f /sdcard/mhtml-progress.mp4
 adb shell screenrecord --size 540x960 --bit-rate 8000000 --time-limit 38 /sdcard/mhtml-progress.mp4 > "$report/screenrecord.log" 2>&1 &
 recording=$!
 sleep 1
-tap_label "$report/progress-start.xml" '扫描 Downloads'
+tap '刷新当前目录'
 wait "$recording"
 adb pull /sdcard/mhtml-progress.mp4 "$report/progress-scan.mp4"
 visual_ok=false
@@ -247,9 +384,9 @@ if python3 .github/scripts/assert-scan-progress-frame.py "$report/progress-scan.
 else
   echo 'FAIL could not prove both scan progress shapes from the device recording' | tee -a "$report/checks.txt"
 fi
-library_has '已检查 800 个文件' '全部 0'
+folder Downloads 0 0 '已检查 3200 个文件'
 cp "$report/window.xml" "$report/large-complete.xml"
-echo 'PASS scanned all 800 ordinary files without indexing them' | tee -a "$report/checks.txt"
+echo 'PASS scanned all 3200 ordinary files without indexing them' | tee -a "$report/checks.txt"
 
 # Simulate Android's reduced-motion setting and verify that the same optimized
 # APK still handles a real scan and reader entry in night mode. These checks
@@ -258,24 +395,20 @@ adb shell settings put global animator_duration_scale 0
 adb shell settings put global transition_animation_scale 0
 adb shell settings put global window_animation_scale 0
 adb shell cmd uimode night yes >/dev/null
-adb shell 'for folder in /sdcard/Download/ci-progress-*; do rm -rf "$folder"; done'
+adb shell 'rm -f /sdcard/Download/ci-progress-*.txt'
 adb push "$tmp/ci-extensionless-archive" "$fixture_path"
-library_has '还没有发现离线网页' '全部 0'
-tap_label "$report/window.xml" '扫描 Downloads'
-library_has "$fixture_title" '全部 1'
+expect Downloads '刷新当前目录' '!取消扫描'
+tap '刷新当前目录'
+folder Downloads 0 1 "$fixture_title"
 cp "$report/window.xml" "$report/night-reduced-motion-library.xml"
 adb exec-out screencap -p > "$report/night-reduced-motion-library.png"
-tap_label "$report/window.xml" "$fixture_title"
-for _ in $(seq 1 12); do
-  if ui_state && grep -Fq '阅读设置' "$report/window.xml"; then break; fi
-  sleep 1
-done
-grep -Fq '阅读设置' "$report/window.xml"
+tap "$fixture_title"
+expect '阅读设置'
 adb exec-out screencap -p > "$report/night-reduced-motion-reader.png"
 adb shell pidof "$package" | grep -Eq '[0-9]+'
 adb logcat -d -b crash > "$report/crash.log"
 if grep -Fq "Process: $package," "$report/crash.log"; then
-  echo 'The optimized APK crashed during dark/reduced-motion testing' >&2
+  echo 'The optimized APK crashed during smoke testing' >&2
   exit 1
 fi
 echo 'PASS dark + reduced-motion scan and reader entry' | tee -a "$report/checks.txt"
