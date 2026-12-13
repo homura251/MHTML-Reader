@@ -216,3 +216,93 @@ jobs:
           path: device-smoke-report/
           if-no-files-found: ignore
           retention-days: 14
+
+  downloadable-apk:
+    name: Publish direct APK download (no ZIP)
+    needs: [build, optimized-apk-smoke]
+    # The built APK stays in the internal Actions artifact for smoke tests.
+    # Release the tested binary itself as an .apk attachment for end users.
+    # Only owner-authored same-repo PRs can publish, and only after smoke passes.
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      (
+        (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') ||
+        (
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.user.login == github.repository_owner &&
+          needs.optimized-apk-smoke.result == 'success'
+        )
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+    steps:
+      - name: Download the APK built in this run
+        uses: actions/download-artifact@v4
+        with:
+          name: MHTML-Reader-release-${{ github.sha }}
+          path: ci-apk
+      - name: Download signing and size report
+        uses: actions/download-artifact@v4
+        with:
+          name: MHTML-Reader-r8-report-${{ github.sha }}
+          path: ci-report
+      - name: Publish the installable APK as a GitHub pre-release attachment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          test -s ci-apk/app-release.apk
+          test -s ci-report/apk-size-report.md
+          if [[ "$GITHUB_EVENT_NAME" == 'pull_request' ]]; then
+            latest_head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+            if [[ "$latest_head" != "$SOURCE_SHA" ]]; then
+              echo '::error::PR was updated after testing; refusing a stale APK release.'
+              exit 1
+            fi
+            channel="pr${PR_NUMBER}"
+          else
+            channel=main
+          fi
+          short_sha="${SOURCE_SHA::7}"
+          tag="ci-${channel}-${short_sha}"
+          apk="MHTML-Reader-CI-${channel}-${short_sha}.apk"
+          cp ci-apk/app-release.apk "$apk"
+          sha256sum "$apk" > "$apk.sha256"
+          signing="$(sed -n 's/^Signing: //p' ci-report/apk-size-report.md | head -n 1)"
+          if [[ -z "$signing" ]]; then
+            echo '::error::The build did not provide signing-mode metadata.'
+            exit 1
+          fi
+          cat > ci-release-notes.md <<EOF
+          Direct installable APK from a successful Android CI run (not a ZIP).
+
+          Source revision: ${SOURCE_SHA}
+          Tested build revision: ${GITHUB_SHA}
+          CI run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          Signing: ${signing}
+
+          CI download, not an independently certificate-verified official upgrade.
+          For an existing installation, Android requires a matching signer.
+          The existing verified-signature release publishing rules are unchanged.
+          EOF
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$apk" "$apk.sha256" --clobber
+            gh release edit "$tag" --title "MHTML Reader CI ${channel} (${short_sha})" --prerelease --notes-file ci-release-notes.md
+          else
+            gh release create "$tag" "$apk" "$apk.sha256" \
+              --target "$SOURCE_SHA" \
+              --title "MHTML Reader CI ${channel} (${short_sha})" \
+              --notes-file ci-release-notes.md \
+              --prerelease
+          fi
+          echo "### APK (direct download, no ZIP)" >> "$GITHUB_STEP_SUMMARY"
+          echo "[Download ${apk}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${tag}/${apk})" >> "$GITHUB_STEP_SUMMARY"
