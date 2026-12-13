@@ -217,10 +217,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  pr-direct-apk:
-    name: Publish tested PR APK as a direct download
-    # PR previews never receive the production signing key. Do not run for forks
-    # or other contributors; only the repository owner's own same-repo PRs.
+  pr-official-apk:
+    name: Sign and publish verified PR APK
+    # Only owner-authored same-repository PRs receive an official signer.
+    # Compile and emulator-test WITHOUT production secrets; only the exact
+    # already-tested artifact enters this isolated signing job.
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -230,52 +231,127 @@ jobs:
     permissions:
       contents: write
       actions: read
+      pull-requests: read
     steps:
-      - name: Download the exact APK that passed smoke testing
+      - name: Download tested optimized APK
         uses: actions/download-artifact@v4
         with:
           name: MHTML-Reader-release-${{ github.sha }}
           path: tested-apk
 
-      - name: Publish APK directly (not a ZIP)
+      - name: Set up Java for Android signing tools
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android APK signing tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          "$SDKMANAGER" 'build-tools;36.0.0'
+
+      - name: Confirm PR HEAD is still the tested revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          TESTED_PR_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CURRENT_PR_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha')"
+          if [[ "$CURRENT_PR_SHA" != "$TESTED_PR_SHA" ]]; then
+            echo '::error::PR HEAD changed after test; refusing to sign a stale artifact.'
+            exit 1
+          fi
+
+      - name: Apply official release signature and verify certificate
+        id: official-signing
+        shell: bash
+        env:
+          MHTML_SIGNING_KEYSTORE_BASE64: ${{ secrets.MHTML_SIGNING_KEYSTORE_BASE64 }}
+          MHTML_SIGNING_STORE_PASSWORD: ${{ secrets.MHTML_SIGNING_STORE_PASSWORD }}
+          MHTML_SIGNING_KEY_ALIAS: ${{ secrets.MHTML_SIGNING_KEY_ALIAS }}
+          MHTML_SIGNING_KEY_PASSWORD: ${{ secrets.MHTML_SIGNING_KEY_PASSWORD }}
+          EXPECTED_RELEASE_CERT: ${{ vars.MHTML_RELEASE_CERT_SHA256 }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          : "${MHTML_SIGNING_KEYSTORE_BASE64:?Missing official signing keystore secret}"
+          : "${MHTML_SIGNING_STORE_PASSWORD:?Missing official signing store password}"
+          : "${MHTML_SIGNING_KEY_ALIAS:?Missing official signing key alias}"
+          : "${MHTML_SIGNING_KEY_PASSWORD:?Missing official signing key password}"
+          expected="$(printf '%s' "$EXPECTED_RELEASE_CERT" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]:')"
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo '::error::MHTML_RELEASE_CERT_SHA256 must contain the trusted release certificate SHA-256.'
+            exit 1
+          fi
+          IN_APK=tested-apk/app-release.apk
+          test -s "$IN_APK"
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          test -x "$APKSIGNER"
+          KEYSTORE="$RUNNER_TEMP/mhtml-release-signing.keystore"
+          umask 077
+          trap 'rm -f "$KEYSTORE"' EXIT
+          printf '%s' "$MHTML_SIGNING_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          SHORT_SHA="${PR_HEAD_SHA::7}"
+          RELEASE_APK="MHTML-Reader-PR${PR_NUMBER}-${SHORT_SHA}-official.apk"
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$MHTML_SIGNING_KEY_ALIAS" \
+            --ks-pass env:MHTML_SIGNING_STORE_PASSWORD \
+            --key-pass env:MHTML_SIGNING_KEY_PASSWORD \
+            --out "$RELEASE_APK" "$IN_APK"
+          "$APKSIGNER" verify --verbose "$RELEASE_APK" >/dev/null
+          actual="$("$APKSIGNER" verify --print-certs "$RELEASE_APK" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p' | tr '[:upper:]' '[:lower:]')"
+          if [[ "$actual" != "$expected" ]]; then
+            echo '::error::APK certificate does not match the official release certificate; refusing publication.'
+            exit 1
+          fi
+          sha256sum "$RELEASE_APK" > "$RELEASE_APK.sha256"
+          echo "apk_file=$RELEASE_APK" >> "$GITHUB_OUTPUT"
+          echo "### Officially signed PR APK" >> "$GITHUB_STEP_SUMMARY"
+          echo 'APK signature verified against MHTML_RELEASE_CERT_SHA256.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish official-signed APK as direct download (not ZIP)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RELEASE_APK: ${{ steps.official-signing.outputs.apk_file }}
         run: |
           set -euo pipefail
-          test -s tested-apk/app-release.apk
+          test -s "$RELEASE_APK"
           SHORT_SHA="${PR_HEAD_SHA::7}"
-          TAG="pr-${PR_NUMBER}-${SHORT_SHA}"
-          RELEASE_APK="MHTML-Reader-PR${PR_NUMBER}-${SHORT_SHA}.apk"
-          cp tested-apk/app-release.apk "$RELEASE_APK"
+          TAG="pr-${PR_NUMBER}-${SHORT_SHA}-official"
           cat > pr-release-notes.md <<EOF
-          **PR preview / 测试安装包（不是正式签名发布版）**
+          **PR #${PR_NUMBER} preview signed with the verified official release key.**
 
-          Download the attached .apk directly; no ZIP extraction is required.
-          PR: #${PR_NUMBER}
+          Download the attached .apk directly (no ZIP).
           PR head commit: ${PR_HEAD_SHA}
           CI-tested merge commit: ${GITHUB_SHA}
-          Verified workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          CI run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
 
-          This optimized Release APK is signed with a temporary CI debug key.
-          It may not install over an existing copy signed with a different key.
-          The production-signed Release is published from main only after the
-          configured certificate fingerprint has been verified.
+          The Android 35 smoke tests passed on the optimized APK before it
+          was re-signed. This artifact's signing certificate fingerprint was
+          verified against the repository's trusted release certificate.
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$RELEASE_APK" --clobber
-            gh release edit "$TAG" --title "MHTML Reader PR #${PR_NUMBER} (${SHORT_SHA})" --prerelease --notes-file pr-release-notes.md
+            gh release upload "$TAG" "$RELEASE_APK" "$RELEASE_APK.sha256" --clobber
+            gh release edit "$TAG" --title "MHTML Reader PR #${PR_NUMBER} (official signed ${SHORT_SHA})" --prerelease --notes-file pr-release-notes.md
           else
-            gh release create "$TAG" "$RELEASE_APK" \
+            gh release create "$TAG" "$RELEASE_APK" "$RELEASE_APK.sha256" \
               --target "$PR_HEAD_SHA" \
-              --title "MHTML Reader PR #${PR_NUMBER} (${SHORT_SHA})" \
+              --title "MHTML Reader PR #${PR_NUMBER} (official signed ${SHORT_SHA})" \
               --notes-file pr-release-notes.md \
               --prerelease
           fi
-          echo "### Direct APK download (no ZIP)" >> "$GITHUB_STEP_SUMMARY"
-          echo "[${RELEASE_APK}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/${RELEASE_APK})" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "PR preview only: temporary CI signing key, not an official upgrade." >> "$GITHUB_STEP_SUMMARY"
+          echo "[Download ${RELEASE_APK}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/${RELEASE_APK})" >> "$GITHUB_STEP_SUMMARY"
