@@ -38,7 +38,7 @@ internal fun AppDirectoryBar(
     showSearch: Boolean,
     scroll: TopAppBarScrollBehavior,
     onUp: () -> Unit,
-    onSearch: () -> Unit,
+    onSearch: (() -> Unit)?,
     onRefresh: (() -> Unit)?,
     onManage: () -> Unit
 ) {
@@ -50,7 +50,7 @@ internal fun AppDirectoryBar(
             }
         },
         actions = {
-            IconButton(onClick = onSearch) {
+            if (onSearch != null) IconButton(onClick = onSearch) {
                 if (showSearch) Icon(painterResource(R.drawable.ic_material_close), "关闭搜索")
                 else Icon(painterResource(R.drawable.ic_material_search), "搜索网页")
             }
@@ -70,6 +70,7 @@ internal fun AppFolderItem(
     index: Int,
     count: Int,
     title: String,
+    location: String?,
     onEnter: () -> Unit,
     onExclude: () -> Unit
 ) {
@@ -90,9 +91,12 @@ internal fun AppFolderItem(
                 )
             }
         },
+        supportingContent = if (location == null) null else {
+            { Text(location, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+        },
         trailingContent = {
             IconButton(onClick = onExclude) {
-                Icon(painterResource(R.drawable.ic_material_close), "排除：$title")
+                Icon(painterResource(R.drawable.ic_material_close), "排除：${location ?: title}")
             }
         }
     ) {
@@ -143,6 +147,17 @@ internal fun AppDirectoryStatus(
 }
 
 @Composable
+internal fun AppDirectoryIssue(message: String, onRetry: () -> Unit, onManage: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(vertical = AppSpacing.medium)) {
+        Text(message, style = MaterialTheme.typography.bodyLarge)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(AppSpacing.small)) {
+            FilledTonalButton(onClick = onRetry, shapes = ButtonDefaults.shapes()) { Text("重试") }
+            TextButton(onClick = onManage) { Text("管理文件夹") }
+        }
+    }
+}
+
+@Composable
 internal fun AppChooseSource(
     hasLocations: Boolean,
     onRequestAllFiles: () -> Unit,
@@ -154,7 +169,7 @@ internal fun AppChooseSource(
         verticalArrangement = Arrangement.spacedBy(AppSpacing.small)
     ) {
         Text(
-            if (hasLocations) "已授权的文件夹" else "选择网页来源",
+            if (hasLocations) "选择其他来源" else "选择网页来源",
             style = MaterialTheme.typography.titleMediumEmphasized
         )
         Text(

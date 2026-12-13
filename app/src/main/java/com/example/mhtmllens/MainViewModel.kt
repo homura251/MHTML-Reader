@@ -46,6 +46,7 @@ data class AppUiState(
     val showingAll: Boolean = false,
     val requestId: Long = 0,
     val isScanning: Boolean = false,
+    val listingIssue: String? = null,
     val scanProgress: ArchiveScanner.Progress? = null,
     val filesChecked: Int = 0,
     val loadingId: String? = null,
@@ -125,8 +126,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun refreshAccess(): Boolean {
         val current = _ui.value
         val storage = scanner.canReadStorage()
-        val grants = current.rules.included.filter(scanner::hasReadGrant)
-        val keys = grants.map { it.uri }.toSet()
+        val available = if (current.rules.included.isEmpty()) emptySet() else scanner.grantedTrees()
+        val grants = current.rules.included.filter { it.grantUri?.let(available::contains) == true }
+        val keys = grants.mapNotNull { it.grantUri }.toSet()
         val changed = access != keys || current.canReadStorage != storage
         access = keys
         _ui.update {
@@ -154,8 +156,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun readableTrail(trail: List<ScanFolder>): List<ScanFolder> {
         val state = _ui.value
         return trail.takeWhile { folder ->
-            (if (folder.grantUri == null) state.canReadStorage else scanner.hasReadGrant(folder)) &&
-                !state.rules.blocks(folder)
+            val grant = folder.grantUri
+            val readable = if (grant == null) state.canReadStorage
+                else grant in access.orEmpty()
+            readable && !state.rules.blocks(folder)
         }
     }
 
@@ -170,7 +174,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openLocation(folder: ScanFolder) {
-        if (!scanner.hasReadGrant(folder)) {
+        if (folder.grantUri?.let(access.orEmpty()::contains) != true) {
             _ui.update { it.copy(error = "文件夹授权已失效，请重新添加") }
         } else if (_ui.value.rules.blocks(folder)) {
             _ui.update { it.copy(error = "此位置已排除，请先取消排除") }
@@ -211,7 +215,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 requestId = request, trail = trail, showingAll = all,
                 folders = cached?.children.orEmpty(), archives = cached?.files.orEmpty(),
-                filesChecked = cached?.checked ?: 0, isScanning = true, scanProgress = null,
+                filesChecked = cached?.checked ?: 0, isScanning = true, scanProgress = null, listingIssue = null,
                 loadingId = if (trail == current.trail && all == current.showingAll) it.loadingId else null
             )
         }
@@ -226,7 +230,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ScanScope.ALL -> withContext(Dispatchers.IO) { wideStore.load() }
                 }
                 val rules = if (!direct && !all && target == null) {
-                    current.rules.copy(included = current.rules.included.filter { it.uri in access.orEmpty() })
+                    current.rules.copy(included = current.rules.included.filter { it.grantUri?.let(access.orEmpty()::contains) == true })
                 } else current.rules
                 val scan = scanner.scan(
                     scope, rules, if (all) null else target, previous,
@@ -262,8 +266,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 throw e
             } catch (e: Exception) {
                 ensureActive()
-                publish { it.copy(error = "读取失败：${e.userMessage()}") }
-                if (all) browse(trail)
+                if (all) {
+                    publish { it.copy(error = "扫描失败：${e.userMessage()}") }
+                    browse(trail)
+                } else {
+                    publish { it.copy(listingIssue = "暂时无法读取此目录，请检查授权或重试。") }
+                }
             } finally {
                 publish { it.copy(isScanning = false, scanProgress = null) }
             }
@@ -276,7 +284,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             browse(current.trail)
         } else {
             scanJob?.cancel()
-            _ui.update { it.copy(requestId = it.requestId + 1, isScanning = false, scanProgress = null) }
+            _ui.update {
+                it.copy(
+                    requestId = it.requestId + 1, isScanning = false, scanProgress = null,
+                    listingIssue = "已取消，当前列表可能不完整。"
+                )
+            }
         }
     }
 
@@ -308,12 +321,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!current.ready) return
         val next = if (remove) current.rules.remove(folder, exclude) else current.rules.add(folder, exclude)
         folderStore.save(next)
-        if (remove && folder.uri == folder.grantUri &&
-            (next.excluded + next.included).none { it.grantUri == folder.grantUri }
-        ) {
+        val grant = folder.grantUri
+        if (remove && grant != null && !next.referencesGrant(grant)) {
             runCatching {
                 getApplication<Application>().contentResolver.releasePersistableUriPermission(
-                    Uri.parse(folder.uri), Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    Uri.parse(grant), Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             }
         }

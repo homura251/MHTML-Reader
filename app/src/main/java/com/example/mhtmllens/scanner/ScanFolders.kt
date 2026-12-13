@@ -36,6 +36,13 @@ data class ScanRules(
     fun remove(folder: ScanFolder, exclude: Boolean): ScanRules =
         if (exclude) copy(excluded = excluded - folder) else copy(included = included - folder)
 
+    // A saved exclusion may still need its grant for the provider's isChildDocument,
+    // but that alone never makes its former parent a browsable source.
+    fun includesGrant(grant: String): Boolean = included.any { it.grantUri == grant }
+
+    fun referencesGrant(grant: String): Boolean =
+        includesGrant(grant) || excluded.any { it.grantUri == grant }
+
     fun blocks(folder: ScanFolder): Boolean =
         excluded.any { it.uri == folder.uri } || folder.localPath?.let { blocks(it) } == true
 

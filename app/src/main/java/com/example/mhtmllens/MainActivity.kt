@@ -61,6 +61,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
@@ -98,6 +100,7 @@ import com.example.mhtmllens.core.designsystem.widget.AppLibraryEmpty
 import com.example.mhtmllens.core.designsystem.widget.AppLibrarySearch
 import com.example.mhtmllens.core.designsystem.theme.AppSpacing
 import com.example.mhtmllens.core.designsystem.widget.AppDirectoryBar
+import com.example.mhtmllens.core.designsystem.widget.AppDirectoryIssue
 import com.example.mhtmllens.core.designsystem.widget.AppFolderItem
 import com.example.mhtmllens.core.designsystem.widget.AppDirectoryStatus
 import com.example.mhtmllens.core.designsystem.widget.AppChooseSource
@@ -305,24 +308,28 @@ private fun LibraryScreen(
     }
     val pages = remember(ui.archives, query, filter) { ui.archives.matching(query, filter) }
     val options = remember(ui.archives) { ui.archives.filterOptions() }
-    val chooseSource = ui.scope == ScanScope.DOWNLOADS && !ui.canReadDownloads && !ui.downloadsExcluded
+    val chooseSource = ui.ready && ui.scope == ScanScope.DOWNLOADS && !ui.canReadDownloads && !ui.downloadsExcluded
     Scaffold(
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
         contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             AppDirectoryBar(
-                title = if (ui.showingAll) "全部网页" else ui.trail.lastOrNull()?.label?.substringAfterLast('/') ?: "Downloads",
+                title = when {
+                    ui.showingAll -> "全部网页"
+                    chooseSource -> if (ui.folders.isEmpty()) "网页来源" else "已授权文件夹"
+                    else -> ui.trail.lastOrNull()?.label?.substringAfterLast('/') ?: "Downloads"
+                },
                 canGoUp = ui.canGoUp,
                 showSearch = search,
                 scroll = scroll,
-                onUp = vm::goUp,
-                onSearch = {
+                onUp = { if (search) closeSearch() else vm.goUp() },
+                onSearch = if (chooseSource && ui.folders.isEmpty() && !search) null else ({
                     if (search) closeSearch() else {
                         search = true
                         showFirstItem()
                     }
-                },
+                }),
                 onRefresh = if (ui.showingAll || chooseSource) null else {
                     { showFirstItem(); vm.refresh() }
                 },
@@ -344,7 +351,7 @@ private fun LibraryScreen(
                     onQuery = { query = it }, onFilter = { filter = it }
                 )
             }
-            if (ui.ready && chooseSource) item(key = "access") {
+            if (ui.ready && chooseSource && !search) item(key = "access") {
                 AppChooseSource(ui.folders.isNotEmpty(), onRequestAllFiles, onPickFolder, onPickFile)
             }
             if (ui.ready && (!chooseSource || ui.folders.isNotEmpty())) item(key = "summary") {
@@ -359,10 +366,26 @@ private fun LibraryScreen(
                     onCancel = vm::cancelScan
                 )
             }
+            ui.listingIssue?.let { message ->
+                item(key = "listing-issue") { AppDirectoryIssue(message, vm::refresh, onManage) }
+            }
             itemsIndexed(folders, key = { _, folder -> "dir:" + folder.uri }) { index, folder ->
+                val name = folder.label.substringAfterLast('/')
                 AppFolderItem(
-                    index, folders.size, folder.label.substringAfterLast('/'),
-                    onEnter = { vm.enter(folder) }, onExclude = { vm.exclude(folder) }
+                    index, folders.size, name,
+                    location = if (chooseSource) folder.localPath ?: Uri.parse(folder.uri).authority else null,
+                    onEnter = { vm.enter(folder) },
+                    onExclude = {
+                        vm.exclude(folder)
+                        coroutineScope.launch {
+                            snackbar.currentSnackbarData?.dismiss()
+                            val result = snackbar.showSnackbar(
+                                message = "已排除 $name 及其子文件夹", actionLabel = "撤销",
+                                duration = SnackbarDuration.Short
+                            )
+                            if (result == SnackbarResult.ActionPerformed) vm.removeFolder(folder, true)
+                        }
+                    }
                 )
             }
             itemsIndexed(pages, key = { _, item -> item.id }) { index, item ->
@@ -373,7 +396,9 @@ private fun LibraryScreen(
                     onClick = { vm.open(item) }
                 )
             }
-            if (folders.isEmpty() && pages.isEmpty() && ui.ready && !ui.isScanning && !chooseSource) {
+            if (folders.isEmpty() && pages.isEmpty() && ui.ready && !ui.isScanning && ui.listingIssue == null &&
+                (!chooseSource || search)
+            ) {
                 item(key = "empty") {
                     AppLibraryEmpty(
                         reason = emptyReason(

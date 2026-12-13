@@ -78,6 +78,21 @@ class ScanFoldersTest {
             ScanFolder("content://example.docs/tree/document/document/other", "child").grantUri)
     }
 
+    @Test fun removingRootAndExclusionInEitherOrderReleasesOnlyTheLastReference() {
+        val uri = "content://example.docs/tree/root"
+        val root = ScanFolder(uri, "root")
+        val child = ScanFolder("$uri/document/child", "child")
+        val rules = ScanRules(included = listOf(root), excluded = listOf(child))
+        val rootRemoved = rules.remove(root, exclude = false)
+        assertFalse(rootRemoved.includesGrant(uri))
+        assertTrue(rootRemoved.referencesGrant(uri))
+        assertFalse(rootRemoved.remove(child, exclude = true).referencesGrant(uri))
+        val childRestored = rules.remove(child, exclude = true)
+        assertTrue(childRestored.includesGrant(uri))
+        assertTrue(childRestored.referencesGrant(uri))
+        assertFalse(childRestored.remove(root, exclude = false).referencesGrant(uri))
+    }
+
     @Test fun navigationCacheIsBoundedAndAHotDirectorySurvivesEviction() {
         val cache = FolderCache(maxFolders = 2, maxEntriesPerFolder = 1)
         val a = ArchiveIndexSnapshot(lastDownloadsScanMillis = 1L)

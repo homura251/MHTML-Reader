@@ -47,13 +47,13 @@ class ArchiveScanner(private val context: Context) {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
 
     /** A remembered URI alone is not evidence that the grant still exists. */
-    fun hasReadGrant(folder: ScanFolder): Boolean {
-        val grant = folder.grantUri ?: return folder.uri.startsWith("file:") && canReadStorage()
-        return try {
-            resolver.persistedUriPermissions.any { it.isReadPermission && it.uri.toString() == grant }
-        } catch (_: SecurityException) {
-            false
-        }
+    fun grantedTrees(): Set<String> = try {
+        resolver.persistedUriPermissions.asSequence()
+            .filter { it.isReadPermission }
+            .map { it.uri.toString() }
+            .toSet()
+    } catch (_: SecurityException) {
+        emptySet()
     }
 
     private val recentFolders = FolderCache()

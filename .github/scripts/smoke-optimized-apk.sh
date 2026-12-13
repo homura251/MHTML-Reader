@@ -237,6 +237,30 @@ adb shell input keyevent 4
 folder Downloads 2 1 Skip SkipExtra "$fixture_title"
 echo 'PASS automatic shallow scan, extensionless archive, decoy rejection and reader return' | tee -a "$report/checks.txt"
 
+# Enter near the end of a long list. The child has no content, and returning
+# must restore the scrolled parent, not merely the same toolbar title.
+adb shell 'for n in $(seq 11 40); do mkdir -p "/sdcard/Download/Skip/Long/Row$n"; done'
+tap Skip
+folder Skip 2 1 Long Deep
+tap Long
+folder Long 30 0 Row11 '!Row40'
+for _ in $(seq 1 6); do
+  adb shell input swipe 530 1530 530 450 280
+done
+expect Row39 Row40 '!Row11'
+capture scrolled-parent
+tap Row39
+folder Row39 0 0 '还没有发现离线网页'
+adb shell input keyevent 4
+expect Long Row39 Row40 '!Row11'
+capture restored-scroll
+tap '返回上一级'
+folder Skip 2 1 Long Deep
+tap '返回上一级'
+folder Downloads 2 1 Skip SkipExtra
+adb shell 'for n in $(seq 11 40); do rmdir "/sdcard/Download/Skip/Long/Row$n"; done; rmdir /sdcard/Download/Skip/Long'
+echo 'PASS empty child and scroll restoration deep in a 30-folder list' | tee -a "$report/checks.txt"
+
 # A full-device scan is optional. Starting it inside a child must not lose that
 # child's place in the directory stack when the flat results are dismissed.
 tap Skip
@@ -317,7 +341,7 @@ echo 'PASS DocumentsUI, direct selection, child browsing, persistent reopening a
 # With the broad grant revoked, no stale Downloads page or arbitrary sibling
 # should remain. Browsing the one authorized tree must not need a full scan.
 launch deny saf-only-launch
-expect Downloads SkipExtra '!Skip' "!$fixture_title" '!ExternalArticle' '!取消扫描'
+expect '已授权文件夹' SkipExtra '!Downloads' '!Skip' "!$fixture_title" '!ExternalArticle' '!取消扫描'
 capture saf-only-home
 tap SkipExtra
 verify_parent
