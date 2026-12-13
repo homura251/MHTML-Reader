@@ -22,8 +22,10 @@ data class ArchiveIndexSnapshot(
     val treeFiles: Map<String, Set<String>> = emptyMap()
 )
 
-class ArchiveIndexStore(context: Context) {
-    private val indexFile = File(context.filesDir, "archive-index-v2.json")
+class ArchiveIndexStore(context: Context, wide: Boolean = false) {
+    // Full-device fingerprints can dwarf the Downloads index. Never parse them on startup.
+    private val indexFile = if (wide) File(context.cacheDir, "archive-wide-v1.json")
+        else File(context.filesDir, "archive-index-v2.json")
 
     fun load(): ArchiveIndexSnapshot {
         if (!indexFile.isFile) return ArchiveIndexSnapshot()
@@ -91,7 +93,8 @@ class ArchiveIndexStore(context: Context) {
             ArchiveIndexSnapshot(
                 archives = archives.sortedByDescending { it.modifiedMillis },
                 fingerprints = fingerprints,
-                lastDownloadsScanMillis = if (current) root.optLong("lastDownloadsScanMillis", 0L) else 0L,
+                lastDownloadsScanMillis = if (current && root.optInt("version") >= 4)
+                    root.optLong("lastDownloadsScanMillis", 0L) else 0L,
                 treeFiles = trees
             )
         }.getOrElse {
@@ -101,7 +104,7 @@ class ArchiveIndexStore(context: Context) {
 
     fun save(snapshot: ArchiveIndexSnapshot) {
         val root = JSONObject()
-            .put("version", 3)
+            .put("version", 4)
             .put("detectorVersion", DETECTOR_VERSION)
             .put("lastDownloadsScanMillis", snapshot.lastDownloadsScanMillis)
 

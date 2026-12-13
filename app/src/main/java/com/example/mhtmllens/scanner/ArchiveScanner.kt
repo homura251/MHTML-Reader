@@ -3,9 +3,8 @@ package com.example.mhtmllens.scanner
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.Environment
-import android.provider.DocumentsContract
-import android.provider.DocumentsContract.Document
 import androidx.documentfile.provider.DocumentFile
 import com.example.mhtmllens.mhtml.ArchiveSignature
 import com.example.mhtmllens.mhtml.MhtmlParser
@@ -14,11 +13,12 @@ import com.example.mhtmllens.model.ArchiveFormat
 import com.example.mhtmllens.model.ArchiveItem
 import com.example.mhtmllens.storage.ArchiveIndexSnapshot
 import com.example.mhtmllens.storage.FileFingerprint
+import com.example.mhtmllens.storage.StorageLocations
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
-import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -31,8 +31,8 @@ class ArchiveScanner(private val context: Context) {
         val items: List<ArchiveItem>,
         val filesChecked: Int,
         val fingerprints: Map<String, FileFingerprint> = emptyMap(),
-        val permissionRequired: Boolean = false,
-        val treeFiles: Set<String> = emptySet()
+        val skipped: Int = 0,
+        val folders: List<ScanFolder> = emptyList()
     )
 
     data class Progress(val checked: Int, val total: Int) {
@@ -43,120 +43,106 @@ class ArchiveScanner(private val context: Context) {
             get() = checked >= total
     }
 
-    suspend fun scanDownloads(
-        previous: ArchiveIndexSnapshot = ArchiveIndexSnapshot(),
-        onProgress: (Progress) -> Unit = {}
-    ): ScanResult = withContext(Dispatchers.IO) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            return@withContext ScanResult(
-                items = previous.archives,
-                filesChecked = 0,
-                fingerprints = previous.fingerprints,
-                permissionRequired = true
-            )
-        }
+    fun canReadStorage(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
 
-        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        if (!downloads.exists() || !downloads.canRead()) {
-            return@withContext ScanResult(previous.archives, 0, previous.fingerprints)
+    /** A remembered URI alone is not evidence that the grant still exists. */
+    fun hasReadGrant(folder: ScanFolder): Boolean {
+        val grant = folder.grantUri ?: return folder.uri.startsWith("file:") && canReadStorage()
+        return try {
+            resolver.persistedUriPermissions.any { it.isReadPermission && it.uri.toString() == grant }
+        } catch (_: SecurityException) {
+            false
         }
-        // Discover files once. Reuse this queue to inspect content, not a second directory walk.
-        val candidates = downloads.walkTopDown()
-            .maxDepth(MAX_DEPTH)
-            .onEnter { dir -> ensureActive(); !dir.name.startsWith('.') }
-            .filter { ensureActive(); it.isFile }
-            .toList()
-        val pass = ScanPass(previous, candidates.size, onProgress)
-        // Keep SAF fingerprints; this scan owns only absolute filesystem paths.
-        val fingerprints = previous.fingerprints.filterKeys { it.startsWith(CONTENT_PREFIX) }.toMutableMap()
-        candidates.forEach { file ->
-            ensureActive()
-            val path = file.absolutePath
-            val stamp = FileFingerprint(path, file.length(), file.lastModified(), file.name)
-            pass.check(
-                stamp = stamp,
-                itemId = "file:$path",
-                name = file.name,
-                access = ArchiveAccess.FILE,
-                locator = path,
-                fingerprints = fingerprints,
-                open = { FileInputStream(file) }
-            )
-        }
-
-        ScanResult(
-            items = (pass.found + previous.archives.filter { it.access == ArchiveAccess.CONTENT })
-                .distinctBy { it.id }.sortedByDescending { it.modifiedMillis },
-            filesChecked = pass.checked,
-            fingerprints = fingerprints
-        )
     }
 
-    suspend fun scanTree(
-        treeUri: Uri,
-        previous: ArchiveIndexSnapshot = ArchiveIndexSnapshot(),
-        onProgress: (Progress) -> Unit = {}
+    private val recentFolders = FolderCache()
+
+    /** DOWNLOADS and FOLDERS are directory listings, not recursive scans. onFolders
+     * runs on the IO dispatcher before opening any file, including on a cache miss. */
+    suspend fun scan(
+        scope: ScanScope,
+        rules: ScanRules,
+        selected: ScanFolder?,
+        previous: ArchiveIndexSnapshot,
+        onFolders: (List<ScanFolder>) -> Unit = {},
+        onProgress: (Progress) -> Unit
     ): ScanResult = withContext(Dispatchers.IO) {
-        val rootId = DocumentsContract.getTreeDocumentId(treeUri)
-        val candidates = mutableListOf<TreeCandidate>()
-        val files = mutableSetOf<String>()
-        val visitedDirectories = mutableSetOf<String>()
-        val staleTreeFiles = previous.treeFiles[treeUri.toString()].orEmpty()
-        val fingerprints = previous.fingerprints.filterKeys { it !in staleTreeFiles }.toMutableMap()
-
-        fun visit(documentId: String, depth: Int) {
-            ensureActive()
-            if (depth >= MAX_DEPTH || !visitedDirectories.add(documentId)) return
-            val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
-            // Get metadata once per directory instead of per-row DocumentFile binder calls.
-            val folders = mutableListOf<String>()
-            val cursor = resolver.query(children, CHILD_COLUMNS, null, null, null)
-                ?: throw IOException("无法读取文件夹")
-            cursor.use {
-                val idColumn = it.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
-                val mimeColumn = it.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
-                val nameColumn = it.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)
-                val sizeColumn = it.getColumnIndex(Document.COLUMN_SIZE)
-                val modifiedColumn = it.getColumnIndex(Document.COLUMN_LAST_MODIFIED)
-                while (it.moveToNext()) {
+        val key = selected?.uri?.takeIf { scope == ScanScope.FOLDERS }
+        val cached = key?.let(recentFolders::get) ?: previous
+        val result = suspendCancellableCoroutine<ScanResult> { task ->
+            val signal = CancellationSignal()
+            task.invokeOnCancellation { signal.cancel() }
+            task.resumeWith(runCatching {
+                inspectDirectory(scope, rules, selected, cached, onFolders, onProgress, signal) {
                     ensureActive()
-                    val childId = it.getString(idColumn) ?: continue
-                    val name = it.getString(nameColumn) ?: "Offline document"
-                    if (it.getString(mimeColumn) == Document.MIME_TYPE_DIR) {
-                        folders += childId
-                    } else {
-                        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
-                        val key = "$CONTENT_PREFIX$uri"
-                        if (!files.add(key)) continue
-                        val stamp = FileFingerprint(
-                            key,
-                            if (sizeColumn >= 0 && !it.isNull(sizeColumn)) it.getLong(sizeColumn) else -1L,
-                            if (modifiedColumn >= 0 && !it.isNull(modifiedColumn)) it.getLong(modifiedColumn) else 0L,
-                            name
-                        )
-                        candidates += TreeCandidate(uri, stamp)
-                    }
                 }
-            }
-            folders.forEach { visit(it, depth + 1) }
+            })
         }
+        ensureActive()
+        if (key != null && result.skipped == 0) {
+            recentFolders.put(key, ArchiveIndexSnapshot(result.items, result.fingerprints))
+        }
+        result
+    }
 
-        visit(rootId, 0)
-        val pass = ScanPass(previous, candidates.size, onProgress)
-        // Enumerate once, and open streams only after the provider cursors are closed.
-        candidates.forEach { (uri, stamp) ->
-            ensureActive()
+    private fun inspectDirectory(
+        scope: ScanScope,
+        rules: ScanRules,
+        selected: ScanFolder?,
+        previous: ArchiveIndexSnapshot,
+        onFolders: (List<ScanFolder>) -> Unit,
+        onProgress: (Progress) -> Unit,
+        signal: CancellationSignal,
+        checkActive: () -> Unit
+    ): ScanResult {
+        val discovery = ScanDiscovery(context, StorageLocations(context), rules, signal, checkActive)
+        discovery.collect(scope, canReadStorage(), selected)
+        checkActive()
+        val folders = discovery.folders
+        if (scope != ScanScope.ALL) onFolders(folders)
+        val pass = ScanPass(
+            previous, discovery.candidates.size, onProgress,
+            if (scope == ScanScope.DOWNLOADS) Int.MAX_VALUE else MAX_WIDE_NEGATIVE_STAMPS
+        )
+        val fingerprints = linkedMapOf<String, FileFingerprint>()
+        for (candidate in discovery.candidates) {
+            checkActive()
+            val (stamp, access, locator) = candidate
             pass.check(
                 stamp = stamp,
-                itemId = stamp.path,
+                itemId = candidate.itemId,
                 name = stamp.displayName,
-                access = ArchiveAccess.CONTENT,
-                locator = uri.toString(),
+                access = access,
+                locator = locator,
                 fingerprints = fingerprints,
-                open = { resolver.openInputStream(uri) ?: throw IOException("无法读取文件") }
+                open = {
+                    when (access) {
+                        ArchiveAccess.FILE -> FileInputStream(locator)
+                        ArchiveAccess.CONTENT -> {
+                            val asset = resolver.openAssetFileDescriptor(Uri.parse(locator), "r", signal)
+                                ?: throw IOException("无法读取文件")
+                            try {
+                                asset.createInputStream() // Closing the stream closes its descriptor.
+                            } catch (e: Exception) {
+                                asset.close()
+                                throw e
+                            }
+                        }
+                    }
+                }
             )
         }
-        ScanResult(pass.found.sortedByDescending { it.modifiedMillis }, pass.checked, fingerprints, treeFiles = files)
+        // Never replace a good index with an apparent empty scan when access disappeared.
+        if (pass.checked > 0 && pass.failed == pass.checked) throw IOException("文件无法读取，请检查授权")
+        checkActive()
+        return ScanResult(
+            folders = folders,
+            items = pass.found.sortedByDescending { it.modifiedMillis },
+            filesChecked = pass.checked,
+            fingerprints = fingerprints,
+            skipped = discovery.skipped + pass.failed
+        )
     }
 
     suspend fun inspectUri(uri: Uri): ArchiveItem? = withContext(Dispatchers.IO) {
@@ -185,13 +171,15 @@ class ArchiveScanner(private val context: Context) {
         ArchiveAccess.CONTENT -> resolver.openInputStream(item.uri)
     }
 
-    fun readArchiveBytes(item: ArchiveItem): ByteArray {
+    fun readArchiveBytes(item: ArchiveItem, checkActive: () -> Unit = {}): ByteArray {
+        checkActive()
         val input = open(item) ?: error("无法读取文件")
         input.use { stream ->
             val out = ByteArrayOutputStream()
             val buffer = ByteArray(64 * 1024)
             var total = 0L
             while (true) {
+                checkActive()
                 val read = stream.read(buffer)
                 if (read <= 0) break
                 total += read
@@ -200,17 +188,18 @@ class ArchiveScanner(private val context: Context) {
                 }
                 out.write(buffer, 0, read)
             }
+            checkActive()
             return out.toByteArray()
         }
     }
 
-    private data class TreeCandidate(val uri: Uri, val stamp: FileFingerprint)
-
     private inner class ScanPass(
         previous: ArchiveIndexSnapshot,
         private val total: Int,
-        private val onProgress: (Progress) -> Unit
+        private val onProgress: (Progress) -> Unit,
+        private val maxMisses: Int
     ) {
+        private var misses = 0
         private val reportEvery = maxOf(1, total / 100)
 
         init {
@@ -219,6 +208,8 @@ class ArchiveScanner(private val context: Context) {
         private val oldItems = previous.archives.associateBy { it.id }
         private val oldFingerprints = previous.fingerprints
         val found = mutableListOf<ArchiveItem>()
+        var failed = 0
+            private set
         var checked = 0
             private set
 
@@ -236,17 +227,20 @@ class ArchiveScanner(private val context: Context) {
                 // Unknown provider metadata and failed opens must never create stale negative cache entries.
                 val comparable = stamp.sizeBytes >= 0L && stamp.modifiedMillis > 0L
                 if (comparable && oldFingerprints[stamp.path] == stamp && (old == null || old.displayName == name)) {
-                    fingerprints[stamp.path] = stamp
+                    if (old != null || misses++ < maxMisses) fingerprints[stamp.path] = stamp
                     old?.let(found::add)
                     return
                 }
                 try {
-                    inspect(name, locator, access, itemId, stamp.sizeBytes, stamp.modifiedMillis, open)?.let(found::add)
-                    if (comparable) fingerprints[stamp.path] = stamp
+                    val item = inspect(name, locator, access, itemId, stamp.sizeBytes, stamp.modifiedMillis, open)
+                    item?.let(found::add)
+                    if (comparable && (item != null || misses++ < maxMisses)) fingerprints[stamp.path] = stamp
                 } catch (_: IOException) {
                     // Retry on next scan; a transient read failure is not a non-web file.
+                    failed++
                     fingerprints.remove(stamp.path)
                 } catch (_: SecurityException) {
+                    failed++
                     fingerprints.remove(stamp.path)
                 }
             } finally {
@@ -313,15 +307,10 @@ class ArchiveScanner(private val context: Context) {
     }
 
     companion object {
+        // Avoid building an unbounded JSON tree for every non-page on a large device.
+        // This caps only cached misses; discovery, progress and hits are never truncated.
+        private const val MAX_WIDE_NEGATIVE_STAMPS = 12_000
         private const val CONTENT_PREFIX = "content:"
-        private const val MAX_DEPTH = 16
-        private val CHILD_COLUMNS = arrayOf(
-            Document.COLUMN_DOCUMENT_ID,
-            Document.COLUMN_DISPLAY_NAME,
-            Document.COLUMN_MIME_TYPE,
-            Document.COLUMN_SIZE,
-            Document.COLUMN_LAST_MODIFIED
-        )
         const val MAX_ARCHIVE_BYTES = 256L * 1024L * 1024L
     }
 }
