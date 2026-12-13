@@ -90,7 +90,7 @@ jobs:
           printf '\nSigning: %s\n' "$MHTML_SIGNING_MODE" >> apk-size-report.md
           cat apk-size-report.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload optimized APK artifact
+      - name: Upload APK for downstream smoke testing (CI-only artifact)
         uses: actions/upload-artifact@v4
         with:
           name: MHTML-Reader-release-${{ github.sha }}
@@ -216,3 +216,65 @@ jobs:
           path: device-smoke-report/
           if-no-files-found: ignore
           retention-days: 14
+
+  pr-direct-apk:
+    name: Publish tested PR APK as a direct download
+    # PR previews never receive the production signing key. Do not run for forks
+    # or other contributors; only the repository owner's own same-repo PRs.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner
+    needs: [build, optimized-apk-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download the exact APK that passed smoke testing
+        uses: actions/download-artifact@v4
+        with:
+          name: MHTML-Reader-release-${{ github.sha }}
+          path: tested-apk
+
+      - name: Publish APK directly (not a ZIP)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test -s tested-apk/app-release.apk
+          SHORT_SHA="${PR_HEAD_SHA::7}"
+          TAG="pr-${PR_NUMBER}-${SHORT_SHA}"
+          RELEASE_APK="MHTML-Reader-PR${PR_NUMBER}-${SHORT_SHA}.apk"
+          cp tested-apk/app-release.apk "$RELEASE_APK"
+          cat > pr-release-notes.md <<EOF
+          **PR preview / 测试安装包（不是正式签名发布版）**
+
+          Download the attached .apk directly; no ZIP extraction is required.
+          PR: #${PR_NUMBER}
+          PR head commit: ${PR_HEAD_SHA}
+          CI-tested merge commit: ${GITHUB_SHA}
+          Verified workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          This optimized Release APK is signed with a temporary CI debug key.
+          It may not install over an existing copy signed with a different key.
+          The production-signed Release is published from main only after the
+          configured certificate fingerprint has been verified.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RELEASE_APK" --clobber
+            gh release edit "$TAG" --title "MHTML Reader PR #${PR_NUMBER} (${SHORT_SHA})" --prerelease --notes-file pr-release-notes.md
+          else
+            gh release create "$TAG" "$RELEASE_APK" \
+              --target "$PR_HEAD_SHA" \
+              --title "MHTML Reader PR #${PR_NUMBER} (${SHORT_SHA})" \
+              --notes-file pr-release-notes.md \
+              --prerelease
+          fi
+          echo "### Direct APK download (no ZIP)" >> "$GITHUB_STEP_SUMMARY"
+          echo "[${RELEASE_APK}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/${RELEASE_APK})" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "PR preview only: temporary CI signing key, not an official upgrade." >> "$GITHUB_STEP_SUMMARY"
