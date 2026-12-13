@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -101,6 +102,11 @@ class MainActivity : ComponentActivity() {
         uri?.let(vm::addAndOpen)
     }
 
+    // Suggest an existing Downloads location, without requesting any new permission.
+    // The system picker may ignore the hint or require a subfolder on Android 11+.
+    private val downloadLocation: Uri
+        get() = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download")
+
     private val openTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         uri?.let { vm.addFolder(it, exclude = false) }
     }
@@ -122,8 +128,8 @@ class MainActivity : ComponentActivity() {
                 MhtmlReaderApp(
                     vm = vm,
                     onPickFile = { openFile.launch(arrayOf("*/*")) },
-                    onPickFolder = { openTree.launch(null) },
-                    onPickExclusion = { excludeTree.launch(null) },
+                    onPickFolder = { openTree.launch(downloadLocation) },
+                    onPickExclusion = { excludeTree.launch(downloadLocation) },
                     onRequestAllFiles = ::requestAllFilesAccess
                 )
             }
@@ -140,7 +146,7 @@ class MainActivity : ComponentActivity() {
 
     private fun requestAllFilesAccess() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            openTree.launch(null)
+            openTree.launch(downloadLocation)
             return
         }
         val appIntent = Intent(
@@ -250,12 +256,8 @@ private fun LibraryScreen(
     onCancel: () -> Unit,
     onOpen: (ArchiveItem) -> Unit
 ) {
-    var query by rememberSaveable { mutableStateOf("") }
-    var filter by rememberSaveable { mutableStateOf(LibraryFilter.ALL) }
-    LaunchedEffect(ui.scope) {
-        query = ""
-        filter = LibraryFilter.ALL
-    }
+    var query by rememberSaveable(ui.scope) { mutableStateOf("") }
+    var filter by rememberSaveable(ui.scope) { mutableStateOf(LibraryFilter.ALL) }
 
     val filterCounts = remember(ui.archives) {
         val noExtension = ui.archives.count { !it.hasExtension }

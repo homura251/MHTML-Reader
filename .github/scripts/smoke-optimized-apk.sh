@@ -221,10 +221,9 @@ cp "$report/window.xml" "$report/folder-sheet.xml"
 adb exec-out screencap -p > "$report/folder-sheet.png"
 read -r skip_x skip_y < <(python3 - "$report/window.xml" <<'PY'
 import re, sys, xml.etree.ElementTree as ET
-rows = [(node.get("text",""), list(map(int, re.findall(r"\d+", node.get("bounds","")))))
+rows = [(node.get("content-desc",""), list(map(int, re.findall(r"\d+", node.get("bounds","")))))
         for node in ET.parse(sys.argv[1]).iter("node")]
-label = next(b for name,b in rows if name.endswith("/Download/Skip"))
-x1,y1,x2,y2 = min((b for name,b in rows if name == "排除" and b[1] >= label[3]), key=lambda b:b[1])
+x1,y1,x2,y2 = next(b for name,b in rows if name.startswith("排除：") and name.endswith("/Download/Skip"))
 print((x1+x2)//2, (y1+y2)//2)
 PY
 )
@@ -239,6 +238,84 @@ cp "$report/window.xml" "$report/excluded-after-restart.xml"
 adb shell input keyevent 4
 library_has "$fixture_title" '全部 1'
 echo 'PASS shallow Downloads, recursive full storage, persisted exclusion, return to Downloads' | tee -a "$report/checks.txt"
+# Select a real nested SAF tree through DocumentsUI, not via an app-side test hook.
+tap_system_label() {
+  local label="$1" tap_x tap_y
+  for _ in $(seq 1 10); do
+    if ui_state && read -r tap_x tap_y < <(python3 - "$report/window.xml" "$label" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+for node in ET.parse(sys.argv[1]).iter("node"):
+    if not any((node.get(attr) or "").strip().casefold()==sys.argv[2].casefold()
+               for attr in ["text","content-desc"]):
+        continue
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds","")))
+    if x1 < x2 and y1 < y2:
+        print((x1+x2)//2, (y1+y2)//2)
+        break
+PY
+    ); then
+      adb shell input tap "$tap_x" "$tap_y"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "No visible picker control: $label" >&2
+  return 1
+}
+tap_label "$report/window.xml" '管理文件夹'
+tap_system_label '添加文件夹'
+for _ in $(seq 1 8); do
+  if ui_state; then
+    if grep -Fq 'text="SkipExtra"' "$report/window.xml"; then break; fi
+    if grep -Fq 'text="Download"' "$report/window.xml" && grep -Fq 'text="Documents"' "$report/window.xml"; then
+      tap_system_label 'Download'
+      break
+    fi
+  fi
+  sleep 1
+done
+tap_system_label 'SkipExtra'
+tap_system_label 'Use this folder'
+tap_system_label 'Allow'
+library_has '所选文件夹 · 含子文件夹' '全部 1'
+grep -Fq 'Download/SkipExtra' "$report/window.xml"
+cp "$report/window.xml" "$report/saf-selected.xml"
+adb shell am force-stop "$package"
+adb shell am start -W -n "$activity" > "$report/saf-relaunch.txt"
+library_has 'Downloads · 仅本层' '全部 1'
+tap_label "$report/window.xml" '管理文件夹'
+tap_system_label '扫描已选'
+library_has '所选文件夹 · 含子文件夹' '全部 1'
+grep -Fq 'Download/SkipExtra' "$report/window.xml"
+cp "$report/window.xml" "$report/saf-after-restart.xml"
+scan_all
+library_has '全部网页 · 共享存储' '全部 3'
+cp "$report/window.xml" "$report/deduplicated.xml"
+adb shell input keyevent 4
+library_has "$fixture_title" '全部 1'
+echo 'PASS real DocumentsUI tree, persistent grant and raw/SAF de-duplication' | tee -a "$report/checks.txt"
+# Keep the persisted tree, but remove the emulator's broad storage grant.
+adb shell am force-stop "$package"
+adb shell appops set --uid "$package" MANAGE_EXTERNAL_STORAGE deny
+adb shell am start -W -n "$activity" > "$report/saf-only-launch.txt"
+for _ in $(seq 1 12); do
+  if ui_state && grep -Fq '授权 Downloads' "$report/window.xml" && grep -Fq '扫描全部' "$report/window.xml"; then break; fi
+  sleep 1
+done
+scan_all
+for _ in $(seq 1 12); do
+  if ui_state && grep -Fq '全部网页 · 仅已授权文件夹' "$report/window.xml" && grep -Fq 'Download/SkipExtra' "$report/window.xml"; then break; fi
+  sleep 1
+done
+grep -Fq '全部网页 · 仅已授权文件夹' "$report/window.xml"
+grep -Fq 'Download/SkipExtra' "$report/window.xml"
+grep -Fq '全部 1' "$report/window.xml"
+cp "$report/window.xml" "$report/saf-only.xml"
+echo 'PASS full scan falls back to granted tree without all-files access' | tee -a "$report/checks.txt"
+adb shell am force-stop "$package"
+adb shell appops set --uid "$package" MANAGE_EXTERNAL_STORAGE allow
+adb shell am start -W -n "$activity" > "$report/restore-launch.txt"
+library_has "$fixture_title" '全部 1'
 adb shell 'rm -f /sdcard/Download/Skip/page.html /sdcard/Download/SkipExtra/page.html /sdcard/Documents/CI-Pages/page.html'
 adb shell rm -f "$fixture_path"
 printf '<!doctype html><html><head><meta charset="UTF-8"><title>增量新网页</title></head><body>保留中文</body></html>\n' > "$tmp/increment.html"

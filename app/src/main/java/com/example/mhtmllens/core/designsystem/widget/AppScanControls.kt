@@ -9,7 +9,7 @@ package com.example.mhtmllens.core.designsystem.widget
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -19,6 +19,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import com.example.mhtmllens.R
 import com.example.mhtmllens.core.designsystem.motion.ScanMotion
@@ -187,11 +189,11 @@ fun AppFolderSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(AppSpacing.medium))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(AppSpacing.small)) {
-                    Button(onClick = onPickFolder, shapes = ButtonDefaults.shapes()) { Text("添加文件夹") }
-                    FilledTonalButton(onClick = onPickExclusion, shapes = ButtonDefaults.shapes()) {
-                        Text("排除文件夹")
-                    }
+                ButtonGroup(
+                    overflowIndicator = { ButtonGroupDefaults.OverflowIndicator(it) }
+                ) {
+                    clickableItem(onClick = onPickFolder, label = "添加文件夹")
+                    clickableItem(onClick = onPickExclusion, label = "排除文件夹")
                 }
             }
 
@@ -206,27 +208,27 @@ fun AppFolderSheet(
                         TextButton(onClick = { onScan(null) }) { Text("扫描已选") }
                     }
                 }
-                items(rules.included) { folder ->
-                    FolderRow(folder.label, "移除", { onRemove(folder, false) }, { onScan(folder) })
+                itemsIndexed(rules.included) { index, folder ->
+                    FolderRow(index, rules.included.size, folder.label, "移除", { onRemove(folder, false) }, { onScan(folder) })
                 }
             }
 
             if (rules.excluded.isNotEmpty()) {
                 item { SectionTitle("已排除 · ${rules.excluded.size}") }
-                items(rules.excluded) { folder ->
-                    FolderRow(folder.label, "取消排除", { onRemove(folder, true) })
+                itemsIndexed(rules.excluded) { index, folder ->
+                    FolderRow(index, rules.excluded.size, folder.label, "取消排除", { onRemove(folder, true) })
                 }
             }
             if (parents.isNotEmpty()) {
                 item { SectionTitle("从扫描结果排除") }
-                items(parents) { folder ->
-                    FolderRow(folder.label, "排除", { onExcludeLocal(folder) })
+                itemsIndexed(parents) { index, folder ->
+                    FolderRow(index, parents.size, folder.label, "排除", { onExcludeLocal(folder) })
                 }
             }
             if (openedFiles.isNotEmpty()) {
                 item { SectionTitle("单独打开过的文件") }
-                items(openedFiles) { item ->
-                    FolderRow(item.displayName, "打开", { onOpen(item) })
+                itemsIndexed(openedFiles) { index, item ->
+                    FolderRow(index, openedFiles.size, item.displayName, "打开", { onOpen(item) })
                 }
             }
         }
@@ -244,21 +246,38 @@ private fun SectionTitle(title: String) {
 }
 
 @Composable
-private fun FolderRow(label: String, action: String, onAction: () -> Unit, onScan: (() -> Unit)? = null) {
+private fun FolderRow(
+    index: Int,
+    count: Int,
+    label: String,
+    action: String,
+    onAction: () -> Unit,
+    onScan: (() -> Unit)? = null
+) {
+    val top = if (index == 0) FolderRules.groupRadius else FolderRules.innerRadius
+    val bottom = if (index == count - 1) FolderRules.groupRadius else FolderRules.innerRadius
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = RoundedCornerShape(FolderRules.innerRadius)
+        shape = RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom)
     ) {
         Column(Modifier.padding(horizontal = AppSpacing.medium, vertical = AppSpacing.small)) {
             Text(label, style = MaterialTheme.typography.bodyLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
             Row(horizontalArrangement = Arrangement.spacedBy(AppSpacing.small)) {
                 if (onScan != null) {
-                    TextButton(onClick = onScan, modifier = Modifier.heightIn(min = FolderRules.minimumTouch)) {
+                    TextButton(
+                        onClick = onScan,
+                        modifier = Modifier.heightIn(min = FolderRules.minimumTouch)
+                            .semantics { contentDescription = "扫描此文件夹：$label" }
+                    ) {
                         Text("扫描此文件夹")
                     }
                 }
-                TextButton(onClick = onAction, modifier = Modifier.heightIn(min = FolderRules.minimumTouch)) {
+                TextButton(
+                    onClick = onAction,
+                    modifier = Modifier.heightIn(min = FolderRules.minimumTouch)
+                        .semantics { contentDescription = "$action：$label" }
+                ) {
                     Text(action)
                 }
             }

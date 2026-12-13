@@ -52,7 +52,10 @@ class ArchiveScanner(private val context: Context) {
     ): ScanResult = withContext(Dispatchers.IO) {
         val discovery = ScanDiscovery(context, StorageLocations(context), rules) { ensureActive() }
         discovery.collect(scope, canReadStorage(), selected)
-        val pass = ScanPass(previous, discovery.candidates.size, onProgress)
+        val pass = ScanPass(
+            previous, discovery.candidates.size, onProgress,
+            if (scope == ScanScope.DOWNLOADS) Int.MAX_VALUE else MAX_WIDE_NEGATIVE_STAMPS
+        )
         val fingerprints = linkedMapOf<String, FileFingerprint>()
         for (candidate in discovery.candidates) {
             ensureActive()
@@ -131,8 +134,10 @@ class ArchiveScanner(private val context: Context) {
     private inner class ScanPass(
         previous: ArchiveIndexSnapshot,
         private val total: Int,
-        private val onProgress: (Progress) -> Unit
+        private val onProgress: (Progress) -> Unit,
+        private val maxMisses: Int
     ) {
+        private var misses = 0
         private val reportEvery = maxOf(1, total / 100)
 
         init {
@@ -160,13 +165,14 @@ class ArchiveScanner(private val context: Context) {
                 // Unknown provider metadata and failed opens must never create stale negative cache entries.
                 val comparable = stamp.sizeBytes >= 0L && stamp.modifiedMillis > 0L
                 if (comparable && oldFingerprints[stamp.path] == stamp && (old == null || old.displayName == name)) {
-                    fingerprints[stamp.path] = stamp
+                    if (old != null || misses++ < maxMisses) fingerprints[stamp.path] = stamp
                     old?.let(found::add)
                     return
                 }
                 try {
-                    inspect(name, locator, access, itemId, stamp.sizeBytes, stamp.modifiedMillis, open)?.let(found::add)
-                    if (comparable) fingerprints[stamp.path] = stamp
+                    val item = inspect(name, locator, access, itemId, stamp.sizeBytes, stamp.modifiedMillis, open)
+                    item?.let(found::add)
+                    if (comparable && (item != null || misses++ < maxMisses)) fingerprints[stamp.path] = stamp
                 } catch (_: IOException) {
                     // Retry on next scan; a transient read failure is not a non-web file.
                     failed++
@@ -239,6 +245,9 @@ class ArchiveScanner(private val context: Context) {
     }
 
     companion object {
+        // Avoid building an unbounded JSON tree for every non-page on a large device.
+        // This caps only cached misses; discovery, progress and hits are never truncated.
+        private const val MAX_WIDE_NEGATIVE_STAMPS = 12_000
         private const val CONTENT_PREFIX = "content:"
         const val MAX_ARCHIVE_BYTES = 256L * 1024L * 1024L
     }

@@ -2,6 +2,7 @@ package com.example.mhtmllens.scanner
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import com.example.mhtmllens.model.ArchiveAccess
@@ -22,7 +23,7 @@ internal data class Candidate(
 /** One queue across all locations, so overlapping trees are inspected once,
  * and the determinate progress denominator never changes between roots. */
 internal class ScanDiscovery(
-    private val context: Context,
+    context: Context,
     private val locations: StorageLocations,
     private val rules: ScanRules,
     private val checkActive: () -> Unit
@@ -32,7 +33,8 @@ internal class ScanDiscovery(
     val candidates: Collection<Candidate> get() = queue.values
     private val excludedDocuments = rules.excluded.mapNotNull { folder ->
         val uri = Uri.parse(folder.uri)
-        if (!DocumentsContract.isTreeUri(uri)) null else uri to DocumentsContract.getTreeDocumentId(uri)
+        if (!DocumentsContract.isTreeUri(uri)) null
+        else Triple(uri, DocumentsContract.getTreeDocumentId(uri), folder.localPath)
     }
     var skipped = 0
         private set
@@ -93,10 +95,12 @@ internal class ScanDiscovery(
         val exclusions = excludedDocuments.filter { it.first.authority == authority }
         if (folder.localPath?.let(rules::blocks) == true) return
         val rootDoc = DocumentsContract.buildDocumentUriUsingTree(tree, rootId)
-        if (exclusions.any { (uri, id) ->
-            id == rootId || DocumentsContract.isChildDocument(
-                resolver, DocumentsContract.buildDocumentUriUsingTree(uri, id), rootDoc
-            )
+        if (exclusions.any { (uri, id, path) ->
+            isBlockedRoot(rootId, folder.localPath, id, path) {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && DocumentsContract.isChildDocument(
+                    resolver, DocumentsContract.buildDocumentUriUsingTree(uri, id), rootDoc
+                )
+            }
         }) return
         val pending = ArrayDeque<Pair<String, String?>>()
         pending.add(rootId to folder.localPath)

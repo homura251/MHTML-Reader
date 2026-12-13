@@ -79,3 +79,26 @@ internal fun discoverLocalFiles(
         }
     }
 }
+
+/** Compare roots from the SAME provider. A revoked exclusion grant, or a
+ * provider without ancestry support, must not break every other saved root.
+ * Exact IDs are also checked while visiting children, without using that grant. */
+internal fun isBlockedRoot(
+    id: String,
+    path: String?,
+    excludedId: String,
+    excludedPath: String?,
+    isDescendant: () -> Boolean
+): Boolean {
+    if (id == excludedId) return true
+    if (path != null && excludedPath != null) return path.isInside(excludedPath)
+    return try {
+        isDescendant()
+    } catch (cancelled: java.util.concurrent.CancellationException) {
+        throw cancelled
+    } catch (_: IOException) {
+        false
+    } catch (_: RuntimeException) {
+        false
+    }
+}

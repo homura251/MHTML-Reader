@@ -65,6 +65,16 @@ class ScanFoldersTest {
         assertTrue(rules.remove(folder, false).blocks("/Download/保存"))
     }
 
+    @Test fun staleOrUnsupportedExclusionGrantDoesNotPoisonAnotherRoot() {
+        assertFalse(isBlockedRoot("ok", null, "private", null) { throw SecurityException("revoked") })
+        assertFalse(isBlockedRoot("ok", null, "private", null) { throw UnsupportedOperationException() })
+        assertFalse(isBlockedRoot("ok", null, "private", null) { throw IOException("unmounted") })
+        assertTrue(isBlockedRoot("private", null, "private", null) { error("must not query") })
+        assertTrue(isBlockedRoot("nested", null, "private", null) { true })
+        assertTrue(isBlockedRoot("nested", "/a/b", "private", "/a") { error("use path") })
+        assertFalse(isBlockedRoot("ok", "/ab", "private", "/a") { error("use path") })
+    }
+
     @Test(expected = CancellationException::class)
     fun cancellationInterruptsDiscovery() {
         val root = temp.newFolder("cancel")
