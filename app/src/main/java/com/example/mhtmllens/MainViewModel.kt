@@ -42,6 +42,8 @@ data class AppUiState(
     val canReadDownloads: Boolean = false,
     val scope: ScanScope = ScanScope.DOWNLOADS,
     val pending: ScanScope? = null,
+    val activeFolder: ScanFolder? = null,
+    val downloadsExcluded: Boolean = false,
     val filesChecked: Int = 0,
     val scanProgress: ArchiveScanner.Progress? = null,
     val loadingId: String? = null,
@@ -62,6 +64,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val writes = Channel<ArchiveIndexSnapshot>(Channel.CONFLATED)
     private val wideWrites = Channel<ArchiveIndexSnapshot>(Channel.CONFLATED)
     private var scanJob: Job? = null
+    private var openJob: Job? = null
+    private var initialUriConsumed = false
     private var autoScanAttempted = false
 
     private val _ui = MutableStateFlow(AppUiState())
@@ -117,12 +121,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun refreshAccess() {
         val canRead = scanner.canReadStorage()
+        // A saved path alone is not a permission. A provider can revoke the tree
+        // while the app is away; keep cached rows but offer access recovery.
+        val savedDownloads = _ui.value.rules.included.filter { it.localPath == locations.downloads.absolutePath }
+        val grants = if (canRead || savedDownloads.isEmpty()) emptySet() else {
+            runCatching {
+                getApplication<Application>().contentResolver.persistedUriPermissions
+                    .filter { it.isReadPermission }.map { it.uri.toString() }.toSet()
+            }.getOrDefault(emptySet())
+        }
         _ui.update { current ->
             current.copy(
                 canReadStorage = canRead,
-                canReadDownloads = canRead || current.rules.included.any {
-                    it.localPath == locations.downloads.absolutePath
-                }
+                downloadsExcluded = current.rules.blocks(locations.downloads.absolutePath),
+                canReadDownloads = canRead || savedDownloads.any { it.uri in grants }
             )
         }
     }
@@ -167,6 +179,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         archives = scan.items,
                         scope = scope,
+                        activeFolder = selected,
                         filesChecked = scan.filesChecked,
                         error = if (scan.skipped > 0) "已跳过 ${scan.skipped} 个无法读取的位置或文件，请检查授权" else null
                     )
@@ -186,6 +199,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 scope = ScanScope.DOWNLOADS,
+                activeFolder = null,
                 archives = downloadsOnly(it.rules),
                 filesChecked = if (snapshot.lastDownloadsScanMillis > 0L) snapshot.filesChecked else 0
             )
@@ -245,6 +259,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (reset) it.copy(
                 rules = next,
                 scope = ScanScope.DOWNLOADS,
+                activeFolder = null,
                 archives = downloadsOnly(next),
                 filesChecked = 0,
                 error = if (exclude) "已排除此文件夹及子文件夹，不会删除原文件" else "已移除扫描位置"
@@ -253,13 +268,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshAccess()
     }
 
+    fun openInitialUri(uri: Uri) {
+        // A retained ViewModel already handled ACTION_VIEW before the configuration change.
+        if (initialUriConsumed) return
+        initialUriConsumed = true
+        addAndOpen(uri)
+    }
+
     fun addAndOpen(uri: Uri) {
         takeReadPermission(uri)
-        viewModelScope.launch {
+        openJob?.cancel()
+        openJob = viewModelScope.launch {
             indexReady.await()
             _ui.update { it.copy(error = null, loadingId = uri.toString()) }
-            val item = runCatching { scanner.inspectUri(uri) }
-                .onFailure { if (it is CancellationException) throw it }.getOrNull()
+            val item = try {
+                scanner.inspectUri(uri)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                ensureActive()
+                _ui.update { it.copy(loadingId = null, error = "无法读取文件，请检查授权或重新选择。") }
+                return@launch
+            }
+            ensureActive()
             if (item == null) {
                 _ui.update {
                     it.copy(
@@ -275,68 +305,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             snapshot = snapshot.copy(archives = merged)
             persistSnapshot()
             _ui.update { it.copy(openedFiles = manualFiles()) }
-            open(item)
+            openItem(item)
         }
     }
 
     fun open(item: ArchiveItem) {
-        viewModelScope.launch {
-            _ui.update { it.copy(loadingId = item.id, error = null) }
-            val valid = runCatching { scanner.verify(item) }
-            valid.onFailure { if (it is CancellationException) throw it }
-            if (valid.getOrNull() == false) {
-                val remaining = snapshot.archives.filterNot { it.id == item.id }
-                snapshot = snapshot.copy(archives = remaining)
-                persistSnapshot()
-                _ui.update {
-                    it.copy(
-                        archives = it.archives.filterNot { row -> row.id == item.id },
-                        openedFiles = manualFiles(),
-                        loadingId = null,
-                        error = "此文件不再符合网页存档格式，已移出书库。"
-                    )
-                }
-                return@launch
-            }
-            val parsed = runCatching {
-                valid.getOrThrow()
-                withContext(Dispatchers.IO) {
-                    val bytes = scanner.readArchiveBytes(item)
-                    when (item.format) {
-                        ArchiveFormat.MHTML -> MhtmlParser.parse(bytes)
-                        ArchiveFormat.HTML -> MhtmlParser.parseHtml(
-                            bytes = bytes,
-                            fallbackTitle = item.displayName
-                        )
-                    }
-                }
-            }
+        openJob?.cancel()
+        openJob = viewModelScope.launch { openItem(item) }
+    }
 
-            parsed.onSuccess { archive ->
-                val selectedItem = item.copy(
-                    title = archive.title.ifBlank { item.title },
-                    sourceUrl = archive.rootUrl ?: item.sourceUrl
+    private suspend fun kotlinx.coroutines.CoroutineScope.openItem(item: ArchiveItem) {
+        _ui.update { it.copy(loadingId = item.id, error = null) }
+        val valid = runCatching { scanner.verify(item) }
+        ensureActive()
+        valid.onFailure { if (it is CancellationException) throw it }
+        if (valid.getOrNull() == false) {
+            val remaining = snapshot.archives.filterNot { it.id == item.id }
+            snapshot = snapshot.copy(archives = remaining)
+            persistSnapshot()
+            _ui.update {
+                it.copy(
+                    archives = it.archives.filterNot { row -> row.id == item.id },
+                    openedFiles = manualFiles(),
+                    loadingId = null,
+                    error = "此文件不再符合网页存档格式，已移出书库。"
                 )
-                fun refresh(rows: List<ArchiveItem>) = rows.map { if (it.id == item.id) selectedItem else it }
-                snapshot = snapshot.copy(archives = refresh(snapshot.archives))
-                persistSnapshot()
-                _ui.update {
-                    it.copy(
-                        loadingId = null,
-                        selected = LoadedArchive(selectedItem, archive),
-                        archives = refresh(it.archives),
-                        openedFiles = manualFiles()
+            }
+            return
+        }
+        val parsed = runCatching {
+            valid.getOrThrow()
+            withContext(Dispatchers.IO) {
+                val bytes = scanner.readArchiveBytes(item) { ensureActive() }
+                ensureActive()
+                when (item.format) {
+                    ArchiveFormat.MHTML -> MhtmlParser.parse(bytes)
+                    ArchiveFormat.HTML -> MhtmlParser.parseHtml(
+                        bytes = bytes,
+                        fallbackTitle = item.displayName
                     )
                 }
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
-                _ui.update { it.copy(loadingId = null, error = "打开失败：${e.userMessage()}") }
             }
+        }
+
+        ensureActive()
+        parsed.onSuccess { archive ->
+            val selectedItem = item.copy(
+                title = archive.title.ifBlank { item.title },
+                sourceUrl = archive.rootUrl ?: item.sourceUrl
+            )
+            fun refresh(rows: List<ArchiveItem>) = rows.map { if (it.id == item.id) selectedItem else it }
+            snapshot = snapshot.copy(archives = refresh(snapshot.archives))
+            persistSnapshot()
+            _ui.update {
+                it.copy(
+                    loadingId = null,
+                    selected = LoadedArchive(selectedItem, archive),
+                    archives = refresh(it.archives),
+                    openedFiles = manualFiles()
+                )
+            }
+        }.onFailure { e ->
+            if (e is CancellationException) throw e
+            _ui.update { it.copy(loadingId = null, error = "打开失败：${e.userMessage()}") }
         }
     }
 
     fun closeArchive() {
-        _ui.update { it.copy(selected = null) }
+        openJob?.cancel()
+        _ui.update { it.copy(selected = null, loadingId = null) }
     }
 
     fun clearError() {

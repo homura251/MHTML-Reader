@@ -38,6 +38,8 @@ fun AppScanCard(
     count: Int,
     checked: Int,
     scope: ScanScope,
+    downloadsExcluded: Boolean,
+    folderName: String?,
     ready: Boolean,
     canReadStorage: Boolean,
     canReadDownloads: Boolean,
@@ -54,11 +56,16 @@ fun AppScanCard(
         ScanScope.FOLDERS -> "所选文件夹 · 含子文件夹"
         ScanScope.ALL -> if (canReadStorage) "全部网页 · 共享存储和已授权文件夹" else "全部网页 · 仅已授权文件夹"
     }
+    val broadAccessSetting = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
     val detail = when {
+        !ready -> "正在准备书库"
         scanning && progress == null -> "正在读取文件夹"
         scanning && progress != null && progress.isFinishing -> "正在整理结果"
         scanning && progress != null -> "正在检查文件 · ${progress.checked} / ${progress.total}"
-        scope == ScanScope.DOWNLOADS && !canReadDownloads -> "授权后扫描下载目录，也可单独选择文件夹。"
+        scope == ScanScope.DOWNLOADS && downloadsExcluded -> "已排除本目录，扫描时会跳过。"
+        scope == ScanScope.DOWNLOADS && !canReadDownloads ->
+            if (count > 0) "当前显示缓存。请重新授权，或选择其他文件夹。"
+            else "可以只授权一个文件夹，或直接打开网页文件。"
         checked > 0 -> "已检查 $checked 个文件"
         else -> "支持 HTML、MHTML 和无后缀网页"
     }
@@ -72,7 +79,19 @@ fun AppScanCard(
             verticalArrangement = Arrangement.spacedBy(AppSpacing.small)
         ) {
             Text(location, style = MaterialTheme.typography.labelLarge)
-            Text("$count 个离线网页", style = MaterialTheme.typography.headlineSmallEmphasized)
+            if (folderName != null) Text(
+                folderName, style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2, overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                when {
+                    !ready -> "正在加载"
+                    scanning && count > 0 -> "上次结果：$count 个网页"
+                    scanning -> "正在扫描"
+                    else -> "$count 个离线网页"
+                },
+                style = MaterialTheme.typography.headlineSmallEmphasized
+            )
             Text(detail, style = MaterialTheme.typography.bodyMedium)
             if (scanning) {
                 ScanProgressBar(progress?.fraction)
@@ -82,8 +101,18 @@ fun AppScanCard(
                     horizontalArrangement = Arrangement.spacedBy(AppSpacing.small),
                     verticalArrangement = Arrangement.spacedBy(AppSpacing.compact)
                 ) {
-                    Button(onClick = onDownloads, enabled = ready, shapes = ButtonDefaults.shapes()) {
-                        Text(if (canReadDownloads) "扫描 Downloads" else "授权 Downloads")
+                    Button(
+                        onClick = if (downloadsExcluded) onManage else onDownloads,
+                        enabled = ready, shapes = ButtonDefaults.shapes()
+                    ) {
+                        Text(
+                            when {
+                                downloadsExcluded -> "查看排除规则"
+                                canReadDownloads -> "扫描 Downloads"
+                                broadAccessSetting -> "设置所有文件访问"
+                                else -> "选择下载目录"
+                            }
+                        )
                     }
                     FilledTonalButton(onClick = onAll, enabled = ready, shapes = ButtonDefaults.shapes()) {
                         Text("扫描全部")
@@ -263,7 +292,7 @@ private fun FolderRow(
     ) {
         Column(Modifier.padding(horizontal = AppSpacing.medium, vertical = AppSpacing.small)) {
             Text(label, style = MaterialTheme.typography.bodyLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            Row(horizontalArrangement = Arrangement.spacedBy(AppSpacing.small)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(AppSpacing.small)) {
                 if (onScan != null) {
                     TextButton(
                         onClick = onScan,

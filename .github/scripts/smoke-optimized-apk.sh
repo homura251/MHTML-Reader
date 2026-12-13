@@ -96,6 +96,26 @@ for entry in Download/Skip Download/SkipExtra Documents/CI-Pages; do
   printf '<!doctype html><html><head><meta charset="UTF-8"><title>%s</title></head><body>网页</body></html>\n' "$entry" > "$tmp/nested.html"
   adb push "$tmp/nested.html" "/sdcard/$entry/page.html"
 done
+# Inspect first launch before granting broad access: there is no empty-directory
+# conclusion yet, and browsing one file must remain an option.
+adb shell appops set --uid "$package" MANAGE_EXTERNAL_STORAGE deny
+adb shell am start -W -n "$activity" > "$report/first-run-launch.txt"
+for _ in $(seq 1 12); do
+  if adb shell uiautomator dump /sdcard/mhtml-ci-window.xml > /dev/null 2>&1 &&
+     adb exec-out cat /sdcard/mhtml-ci-window.xml > "$report/first-run.xml" &&
+     grep -Fq '选择网页来源' "$report/first-run.xml"; then break; fi
+  sleep 1
+done
+for label in '设置所有文件访问' '打开文件' '管理文件夹' '选择网页来源'; do
+  grep -Fq "$label" "$report/first-run.xml"
+done
+if grep -Eq '搜索网页|还没有发现离线网页|MHTML 0' "$report/first-run.xml"; then
+  echo 'Permission or initial library state was mistaken for filtered results.' >&2
+  exit 1
+fi
+adb exec-out screencap -p > "$report/first-run.png"
+adb shell am force-stop "$package"
+
 adb shell appops set --uid "$package" MANAGE_EXTERNAL_STORAGE allow
 adb shell am force-stop "$package"
 adb logcat -c
@@ -199,6 +219,50 @@ library_has() {
 
 adb shell input keyevent 4
 library_has "$fixture_title" '全部 1'
+# Exercise real menu/search state and the reader's layered Back behavior.
+wait_for_ui() {
+  local label="$1"
+  for _ in $(seq 1 10); do
+    if ui_state && grep -Fq "$label" "$report/window.xml"; then return 0; fi
+    sleep 1
+  done
+  echo "Missing UI: $label" >&2
+  return 1
+}
+echo 'PASS first launch without broad permission offers folder and single-file access' | tee -a "$report/checks.txt"
+tap_label "$report/window.xml" '全部 1'
+wait_for_ui '无后缀 1'
+tap_label "$report/window.xml" '无后缀 1'
+library_has "$fixture_title" '无后缀 1'
+tap_label "$report/window.xml" '搜索网页'
+adb shell input text extensionless
+adb shell input keyevent 66
+library_has "$fixture_title" 'extensionless'
+tap_label "$report/window.xml" "$fixture_title"
+wait_for_ui '页内搜索'
+tap_label "$report/window.xml" '页内搜索'
+wait_for_ui '上一个'
+tap_label "$report/window.xml" '返回'
+wait_for_ui '阅读设置'
+if grep -Fq '上一个' "$report/window.xml"; then
+  echo 'Back did not close in-page search' >&2
+  exit 1
+fi
+adb shell input keyevent 4
+library_has 'extensionless' '无后缀 1'
+grep -Fq "$fixture_title" "$report/window.xml"
+cp "$report/window.xml" "$report/search-restored.xml"
+adb exec-out screencap -p > "$report/search-restored.png"
+tap_label "$report/window.xml" '无后缀 1'
+wait_for_ui 'HTML 0'
+tap_label "$report/window.xml" 'HTML 0'
+library_has '没有匹配的网页' '清除搜索和筛选'
+cp "$report/window.xml" "$report/no-match.xml"
+tap_label "$report/window.xml" '清除搜索和筛选'
+library_has "$fixture_title" '全部 1'
+if grep -Fq '清空搜索' "$report/window.xml"; then exit 1; fi
+echo 'PASS close page search before leaving, restore query and filter, recover from no matches' | tee -a "$report/checks.txt"
+
 # A full scan must reach sibling folders and non-Downloads storage.
 scan_all() {
   tap_label "$report/window.xml" '扫描全部'
@@ -299,7 +363,7 @@ adb shell am force-stop "$package"
 adb shell appops set --uid "$package" MANAGE_EXTERNAL_STORAGE deny
 adb shell am start -W -n "$activity" > "$report/saf-only-launch.txt"
 for _ in $(seq 1 12); do
-  if ui_state && grep -Fq '授权 Downloads' "$report/window.xml" && grep -Fq '扫描全部' "$report/window.xml"; then break; fi
+  if ui_state && grep -Fq '设置所有文件访问' "$report/window.xml" && grep -Fq '扫描全部' "$report/window.xml"; then break; fi
   sleep 1
 done
 scan_all
@@ -352,7 +416,12 @@ echo 'PASS incremental add/remove with cached folder state' | tee -a "$report/ch
 adb shell rm -f /sdcard/Download/ci-increment.html "$decoy_path"
 [[ -z "$(adb shell 'find /sdcard/Download -type f -print -quit' | tr -d '\r')" ]]
 tap_label "$report/window.xml" '扫描 Downloads'
-library_has '还没有发现离线网页' '全部 0'
+library_has '还没有发现离线网页' '0 个离线网页'
+if grep -Eq '搜索网页|无后缀 0|筛选网页' "$report/window.xml"; then
+  echo 'Empty library must not show inactive search controls' >&2
+  exit 1
+fi
+grep -Fq '打开一个文件' "$report/window.xml"
 cp "$report/window.xml" "$report/empty.xml"
 adb exec-out screencap -p > "$report/empty-light.png"
 echo 'PASS explicit empty-directory rescan clears old entries' | tee -a "$report/checks.txt"
@@ -375,7 +444,7 @@ adb shell settings put global animator_duration_scale 1
 adb shell settings put global transition_animation_scale 1
 adb shell settings put global window_animation_scale 1
 # Take control coordinates from the real accessibility hierarchy before recording.
-library_has '还没有发现离线网页' '全部 0'
+library_has '还没有发现离线网页' '0 个离线网页'
 cp "$report/window.xml" "$report/progress-start.xml"
 adb shell rm -f /sdcard/mhtml-progress.mp4
 adb shell screenrecord --size 540x960 --bit-rate 8000000 --time-limit 38 /sdcard/mhtml-progress.mp4 > "$report/screenrecord.log" 2>&1 &
@@ -391,7 +460,7 @@ if python3 .github/scripts/assert-scan-progress-frame.py "$report/progress-scan.
 else
   echo 'FAIL could not prove both scan progress shapes from the device recording' | tee -a "$report/checks.txt"
 fi
-library_has '已检查 3200 个文件' '全部 0'
+library_has '已检查 3200 个文件' '0 个离线网页'
 cp "$report/window.xml" "$report/large-complete.xml"
 echo 'PASS scanned all 3200 ordinary files without indexing them' | tee -a "$report/checks.txt"
 
@@ -404,7 +473,7 @@ adb shell settings put global window_animation_scale 0
 adb shell cmd uimode night yes >/dev/null
 adb shell 'rm -f /sdcard/Download/ci-progress-*.txt'
 adb push "$tmp/ci-extensionless-archive" "$fixture_path"
-library_has '还没有发现离线网页' '全部 0'
+library_has '还没有发现离线网页' '0 个离线网页'
 tap_label "$report/window.xml" '扫描 Downloads'
 library_has "$fixture_title" '全部 1'
 cp "$report/window.xml" "$report/night-reduced-motion-library.xml"
@@ -423,6 +492,43 @@ if grep -Fq "Process: $package," "$report/crash.log"; then
   exit 1
 fi
 echo 'PASS dark + reduced-motion scan and reader entry' | tee -a "$report/checks.txt"
+
+# Several screens of real files: returning from an article keeps the same page in view.
+adb shell input keyevent 4
+library_has "$fixture_title" '全部 1'
+for n in $(seq -w 1 14); do
+  printf '<!doctype html><html><head><title>CI-Journey-%s</title></head><body>reader</body></html>\n' "$n" > "$tmp/scroll.html"
+  adb push "$tmp/scroll.html" "/sdcard/Download/journey-$n.html" > /dev/null
+done
+tap_label "$report/window.xml" '扫描 Downloads'
+library_has '全部 15' '15 个离线网页'
+read -r width height < <(adb shell wm size | sed -nE 's/.*: ([0-9]+)x([0-9]+).*/\1 \2/p' | tail -1)
+adb shell input swipe "$((width/2))" "$((height*8/10))" "$((width/2))" "$((height*2/10))" 350
+wait_for_ui 'CI-Journey-'
+cp "$report/window.xml" "$report/before-scroll-open.xml"
+mid_article=$(python3 - "$report/window.xml" "$height" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+rows = {}
+for n in ET.parse(sys.argv[1]).iter('node'):
+    t = n.get('text', '')
+    if re.fullmatch(r'CI-Journey-\d+', t):
+        left, top, right, bottom = map(int, re.findall(r'\d+', n.get('bounds', '')))
+        if right > left and bottom > top:
+            rows[t] = abs((bottom + top) / 2 - int(sys.argv[2]) / 2)
+assert rows
+print(min(rows, key=rows.get))
+PY
+)
+tap_label "$report/window.xml" "$mid_article"
+wait_for_ui '阅读设置'
+adb shell input keyevent 4
+wait_for_ui "$mid_article"
+cp "$report/window.xml" "$report/scroll-restored.xml"
+if grep -Fq '扫描 Downloads' "$report/window.xml"; then
+  echo 'The article list jumped back to its summary' >&2
+  exit 1
+fi
+echo 'PASS return from an article retains the scrolled library position' | tee -a "$report/checks.txt"
 
 # Android Settings renders the installed APK's adaptive icon without any test-only
 # icon resources. Capture in the ordinary system UI under both color schemes.

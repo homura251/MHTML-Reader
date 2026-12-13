@@ -133,13 +133,14 @@ class ArchiveScanner(private val context: Context) {
         ArchiveAccess.CONTENT -> resolver.openInputStream(item.uri)
     }
 
-    fun readArchiveBytes(item: ArchiveItem): ByteArray {
+    fun readArchiveBytes(item: ArchiveItem, checkActive: () -> Unit = {}): ByteArray {
         val input = open(item) ?: error("无法读取文件")
         input.use { stream ->
             val out = ByteArrayOutputStream()
             val buffer = ByteArray(64 * 1024)
             var total = 0L
             while (true) {
+                checkActive()
                 val read = stream.read(buffer)
                 if (read <= 0) break
                 total += read
