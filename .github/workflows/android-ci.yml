@@ -24,6 +24,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Archive build source
+        run: git archive --format=zip --output="$RUNNER_TEMP/MHTML-Reader-source.zip" HEAD
+
+      - name: Upload build source
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/MHTML-Reader-source.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Check adaptive launcher icon safe zone
         run: python3 tools/check_launcher_safe_zone.py
 
