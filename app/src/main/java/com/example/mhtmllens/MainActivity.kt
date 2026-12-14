@@ -1,10 +1,10 @@
 package com.example.mhtmllens
 
-import android.animation.ValueAnimator
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -20,7 +20,6 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -32,40 +31,30 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MediumExtendedFloatingActionButton
-import androidx.compose.material3.FilledTonalToggleButton
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -77,30 +66,41 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.WavyProgressIndicatorDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.mhtmllens.browser.ArchiveWebView
 import com.example.mhtmllens.model.ArchiveFormat
 import com.example.mhtmllens.model.ArchiveItem
-import com.example.mhtmllens.scanner.ArchiveScanner
+import com.example.mhtmllens.model.LibraryFilter
+import com.example.mhtmllens.model.filterOptions
+import com.example.mhtmllens.model.matching
+import com.example.mhtmllens.model.emptyReason
+import com.example.mhtmllens.core.designsystem.widget.AppLibraryEmpty
+import com.example.mhtmllens.core.designsystem.widget.AppLibrarySearch
+import com.example.mhtmllens.core.designsystem.widget.AppScanCard
+import com.example.mhtmllens.core.designsystem.widget.AppFolderSheet
+import com.example.mhtmllens.core.designsystem.widget.AppFullScanDialog
+import com.example.mhtmllens.scanner.ScanScope
 import com.example.mhtmllens.ui.theme.MhtmlReaderTheme
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
@@ -114,8 +114,17 @@ class MainActivity : ComponentActivity() {
         uri?.let(vm::addAndOpen)
     }
 
+    // Suggest an existing Downloads location, without requesting any new permission.
+    // The system picker may ignore the hint or require a subfolder on Android 11+.
+    private val downloadLocation: Uri
+        get() = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download")
+
     private val openTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        uri?.let(vm::scanTree)
+        uri?.let { vm.addFolder(it, exclude = false) }
+    }
+
+    private val excludeTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        uri?.let { vm.addFolder(it, exclude = true) }
     }
 
     private val manageFiles = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -131,13 +140,14 @@ class MainActivity : ComponentActivity() {
                 MhtmlReaderApp(
                     vm = vm,
                     onPickFile = { openFile.launch(arrayOf("*/*")) },
-                    onPickFolder = { openTree.launch(null) },
+                    onPickFolder = { openTree.launch(downloadLocation) },
+                    onPickExclusion = { excludeTree.launch(downloadLocation) },
                     onRequestAllFiles = ::requestAllFilesAccess
                 )
             }
         }
 
-        intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data?.let(vm::addAndOpen)
+        intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data?.let(vm::openInitialUri)
         vm.scanIfReady()
     }
 
@@ -148,7 +158,7 @@ class MainActivity : ComponentActivity() {
 
     private fun requestAllFilesAccess() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            openTree.launch(null)
+            openTree.launch(downloadLocation)
             return
         }
         val appIntent = Intent(
@@ -160,18 +170,65 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class LibraryFilter { ALL, MHTML, HTML, NO_EXTENSION, NAMED }
-
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun MhtmlReaderApp(
     vm: MainViewModel,
     onPickFile: () -> Unit,
     onPickFolder: () -> Unit,
+    onPickExclusion: () -> Unit,
     onRequestAllFiles: () -> Unit
 ) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
+    var folders by rememberSaveable { mutableStateOf(false) }
+    var confirmAll by rememberSaveable { mutableStateOf(false) }
+
+    // These values outlive AnimatedContent's library subtree. Only a successful
+    // change of search location, not a cancelled scan or a reader visit, resets them.
+    val location = ui.scope to ui.activeFolder?.uri
+    var query by rememberSaveable(location) { mutableStateOf("") }
+    var filter by rememberSaveable(location) { mutableStateOf(LibraryFilter.ALL) }
+    val listState = key(location) { rememberLazyListState() }
+    LaunchedEffect(ui.ready, ui.archives.isEmpty()) {
+        if (ui.ready && ui.archives.isEmpty()) {
+            query = ""
+            filter = LibraryFilter.ALL
+        }
+    }
+
+    BackHandler(
+        enabled = ui.selected == null && (ui.loadingId != null || ui.isScanning || ui.scope != ScanScope.DOWNLOADS)
+    ) {
+        when {
+            ui.loadingId != null -> vm.closeArchive()
+            ui.isScanning -> vm.cancelScan()
+            else -> vm.showDownloads()
+        }
+    }
+
+    if (folders) {
+        AppFolderSheet(
+            rules = ui.rules,
+            results = if (ui.scope == ScanScope.ALL) ui.archives else emptyList(),
+            openedFiles = ui.openedFiles,
+            canReadStorage = ui.canReadStorage,
+            onDismiss = { folders = false },
+            onPickFolder = { folders = false; onPickFolder() },
+            onPickExclusion = { folders = false; onPickExclusion() },
+            onScan = { folder -> folders = false; vm.scan(ScanScope.FOLDERS, folder) },
+            onRemove = vm::removeFolder,
+            onExcludeLocal = { folder -> folders = false; vm.excludeLocalFolder(folder) },
+            onOpen = { item -> folders = false; vm.open(item) }
+        )
+    }
+    if (confirmAll) {
+        AppFullScanDialog(
+            canReadStorage = ui.canReadStorage,
+            onDismiss = { confirmAll = false },
+            onConfirm = { confirmAll = false; vm.scan(ScanScope.ALL) }
+        )
+    }
 
     LaunchedEffect(ui.error) {
         val message = ui.error ?: return@LaunchedEffect
@@ -193,11 +250,22 @@ private fun MhtmlReaderApp(
         if (selected == null) {
             LibraryScreen(
                 ui = ui,
+                listState = listState,
+                query = query,
+                filter = filter,
+                onQuery = { query = it },
+                onFilter = { filter = it },
                 snackbar = snackbar,
-                onScan = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) vm::scanDownloads else onPickFolder,
+                onScan = {
+                    if (ui.canReadDownloads) vm.scan(ScanScope.DOWNLOADS) else onRequestAllFiles()
+                },
+                onAll = {
+                    if (!ui.canReadStorage && ui.rules.included.isEmpty()) folders = true
+                    else confirmAll = true
+                },
                 onPickFile = onPickFile,
-                onPickFolder = onPickFolder,
-                onRequestAllFiles = onRequestAllFiles,
+                onManage = { folders = true },
+                onCancel = vm::cancelScan,
                 onOpen = vm::open
             )
         } else {
@@ -214,57 +282,26 @@ private fun MhtmlReaderApp(
 @Composable
 private fun LibraryScreen(
     ui: AppUiState,
+    listState: LazyListState,
+    query: String,
+    filter: LibraryFilter,
+    onQuery: (String) -> Unit,
+    onFilter: (LibraryFilter) -> Unit,
     snackbar: SnackbarHostState,
     onScan: () -> Unit,
+    onAll: () -> Unit,
     onPickFile: () -> Unit,
-    onPickFolder: () -> Unit,
-    onRequestAllFiles: () -> Unit,
+    onManage: () -> Unit,
+    onCancel: () -> Unit,
     onOpen: (ArchiveItem) -> Unit
 ) {
-    var query by rememberSaveable { mutableStateOf("") }
-    var filter by rememberSaveable { mutableStateOf(LibraryFilter.ALL) }
-
-    val filterCounts = remember(ui.archives) {
-        val noExtension = ui.archives.count { !it.hasExtension }
-        val mhtml = ui.archives.count { it.format == ArchiveFormat.MHTML }
-        listOf(
-            LibraryFilter.ALL to "全部 ${ui.archives.size}",
-            LibraryFilter.MHTML to "MHTML $mhtml",
-            LibraryFilter.HTML to "HTML ${ui.archives.size - mhtml}",
-            LibraryFilter.NO_EXTENSION to "无后缀 $noExtension",
-            LibraryFilter.NAMED to "有后缀 ${ui.archives.size - noExtension}"
-        )
-    }
-    val filtered = remember(ui.archives, query, filter) {
-        val q = query.trim()
-        ui.archives.filter { item ->
-            val matchesFilter = when (filter) {
-                LibraryFilter.ALL -> true
-                LibraryFilter.MHTML -> item.format == ArchiveFormat.MHTML
-                LibraryFilter.HTML -> item.format == ArchiveFormat.HTML
-                LibraryFilter.NO_EXTENSION -> !item.hasExtension
-                LibraryFilter.NAMED -> item.hasExtension
-            }
-            val matchesQuery = q.isBlank() ||
-                item.title.contains(q, ignoreCase = true) ||
-                item.displayName.contains(q, ignoreCase = true) ||
-                item.sourceUrl.orEmpty().contains(q, ignoreCase = true)
-            matchesFilter && matchesQuery
-        }
-    }
+    val focus = LocalFocusManager.current
+    val filterCounts = remember(ui.archives) { ui.archives.filterOptions() }
+    val filtered = remember(ui.archives, query, filter) { ui.archives.matching(query, filter) }
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(snackbar) },
-        floatingActionButton = {
-            if (!ui.isScanning) {
-                MediumExtendedFloatingActionButton(
-                    onClick = if (ui.permissionRequired) onRequestAllFiles else onScan,
-                    icon = { Icon(painterResource(R.drawable.ic_material_refresh), contentDescription = null) },
-                    text = { Text("扫描") }
-                )
-            }
-        },
         topBar = {
             CenterAlignedTopAppBar(
                 title = {
@@ -284,6 +321,7 @@ private fun LibraryScreen(
         }
     ) { inner ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(inner),
@@ -291,62 +329,54 @@ private fun LibraryScreen(
                 start = 20.dp,
                 end = 20.dp,
                 top = 12.dp,
-                bottom = 104.dp
+                bottom = 24.dp
             ),
             verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)
         ) {
             item(key = "summary") {
-                SummaryCard(
-                    modifier = Modifier.padding(bottom = 12.dp),
+                AppScanCard(
                     count = ui.archives.size,
                     checked = ui.filesChecked,
+                    scope = ui.pending ?: ui.scope,
+                    downloadsExcluded = ui.downloadsExcluded,
+                    folderName = if (ui.isScanning) null else ui.activeFolder?.label,
+                    ready = ui.ready,
+                    canReadStorage = ui.canReadStorage,
+                    canReadDownloads = ui.canReadDownloads,
                     scanning = ui.isScanning,
-                    scanProgress = ui.scanProgress,
-                    permissionRequired = ui.permissionRequired,
-                    onScan = onScan,
+                    progress = ui.scanProgress,
+                    onDownloads = onScan,
+                    onAll = onAll,
+                    onManage = onManage,
                     onPickFile = onPickFile,
-                    onPickFolder = onPickFolder,
-                    onRequestAllFiles = onRequestAllFiles
+                    onCancel = onCancel
                 )
             }
 
-            item(key = "search") {
-                Column(
-                    modifier = Modifier.padding(bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        leadingIcon = { Icon(painterResource(R.drawable.ic_material_search), contentDescription = null) },
-                        trailingIcon = {
-                            AnimatedVisibility(query.isNotEmpty()) {
-                                IconButton(onClick = { query = "" }) {
-                                    Icon(painterResource(R.drawable.ic_material_close), contentDescription = "清空搜索")
-                                }
-                            }
-                        },
-                        placeholder = { Text("搜索标题、文件名或来源") },
-                        shape = MaterialTheme.shapes.extraLarge
+            if (ui.archives.isNotEmpty()) {
+                item(key = "search") {
+                    AppLibrarySearch(
+                        query = query,
+                        selectedFilter = filter,
+                        options = filterCounts,
+                        onQuery = onQuery,
+                        onFilter = onFilter
                     )
-
-                    FlowRow(
-                        modifier = Modifier.selectableGroup(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        filterCounts.forEach { (value, label) ->
-                            LibraryFilterButton(label, filter == value) { filter = value }
-                        }
-                    }
                 }
             }
 
-            if (filtered.isEmpty() && !ui.isScanning) {
+            if (filtered.isEmpty() && ui.ready && !ui.isScanning) {
                 item(key = "empty") {
-                    EmptyLibrary(
-                        hasAny = ui.archives.isNotEmpty(),
+                    AppLibraryEmpty(
+                        reason = emptyReason(
+                            ui.archives.isNotEmpty(), ui.scope, ui.canReadDownloads, ui.downloadsExcluded
+                        ),
+                        onReset = {
+                            focus.clearFocus()
+                            onQuery("")
+                            onFilter(LibraryFilter.ALL)
+                        },
+                        onManage = onManage,
                         onPickFile = onPickFile
                     )
                 }
@@ -360,149 +390,6 @@ private fun LibraryScreen(
                         loading = ui.loadingId == item.id,
                         onClick = { onOpen(item) }
                     )
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-private fun LibraryFilterButton(label: String, selected: Boolean, onClick: () -> Unit) {
-    FilledTonalToggleButton(
-        checked = selected,
-        onCheckedChange = { if (it) onClick() }
-    ) {
-        Text(label)
-    }
-}
-
-@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
-@Composable
-private fun ScanProgressBar(progress: Float?) {
-    val active = MaterialTheme.colorScheme.onPrimaryContainer
-    val track = MaterialTheme.colorScheme.primary.copy(alpha = 0.36f)
-    when {
-        progress == null -> {
-            // Directory enumeration has no denominator; don't imply any files are checked.
-            Box(
-                Modifier.fillMaxWidth().height(4.dp)
-                    .clip(MaterialTheme.shapes.extraSmall)
-                    .background(track)
-                    .progressSemantics()
-            )
-        }
-        ValueAnimator.areAnimatorsEnabled() -> {
-            val wavelength = WavyProgressIndicatorDefaults.LinearDeterminateWavelength
-            // The native determinate indicator waves only its filled segment;
-            // the Material track for the remaining segment stays straight.
-            LinearWavyProgressIndicator(
-                progress = { progress },
-                modifier = Modifier.fillMaxWidth(),
-                color = active,
-                trackColor = track,
-                amplitude = { 0.65f },
-                wavelength = wavelength,
-                waveSpeed = wavelength / 2.5f
-            )
-        }
-        else -> LinearProgressIndicator(
-            progress = { progress },
-            modifier = Modifier.fillMaxWidth(),
-            color = active,
-            trackColor = track
-        )
-    }
-}
-
-@Composable
-private fun SummaryCard(
-    modifier: Modifier = Modifier,
-    count: Int,
-    checked: Int,
-    scanning: Boolean,
-    scanProgress: ArchiveScanner.Progress?,
-    permissionRequired: Boolean,
-    onScan: () -> Unit,
-    onPickFile: () -> Unit,
-    onPickFolder: () -> Unit,
-    onRequestAllFiles: () -> Unit
-) {
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(36.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
-    ) {
-        Column(
-            modifier = Modifier.padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(56.dp)
-                        .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 28.dp, bottomEnd = 20.dp, bottomStart = 28.dp))
-                        .background(MaterialTheme.colorScheme.primary),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_material_description),
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimary
-                    )
-                }
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        if (permissionRequired) "允许扫描 Downloads" else "$count 个离线网页",
-                        style = if (permissionRequired) MaterialTheme.typography.headlineSmall
-                            else MaterialTheme.typography.headlineLarge
-                    )
-                    Text(
-                        if (permissionRequired) {
-                            "Android 11+ 需要“所有文件访问”才能自动发现 Chrome 保存的无后缀网页。"
-                        } else if (scanning) {
-                            when {
-                                scanProgress == null -> "正在读取文件夹"
-                                scanProgress.isFinishing -> "正在整理结果"
-                                else -> "正在检查文件 · ${scanProgress.checked} / ${scanProgress.total}"
-                            }
-                        } else if (checked > 0) {
-                            "已检查 $checked 个文件；未变化文件使用本地索引，不重复读取内容。"
-                        } else {
-                            "支持 MHTML、HTML 和无后缀网页文件；结果会保存在本地索引。"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
-                    )
-                }
-            }
-
-            AnimatedVisibility(scanning) {
-                ScanProgressBar(scanProgress?.fraction)
-            }
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                if (permissionRequired) {
-                    Button(onClick = onRequestAllFiles, shapes = ButtonDefaults.shapes()) { Text("授权并扫描") }
-                } else {
-                    Button(onClick = onScan, enabled = !scanning, shapes = ButtonDefaults.shapes()) {
-                        Icon(painterResource(R.drawable.ic_material_refresh), contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text(if (scanning) "正在扫描" else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "扫描 Downloads" else "选择文件夹扫描")
-                    }
-                }
-                FilledTonalButton(onClick = onPickFile, shapes = ButtonDefaults.shapes()) { Text("打开文件") }
-            }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                TextButton(onClick = onPickFolder, enabled = !scanning) {
-                    Icon(painterResource(R.drawable.ic_material_folder), contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("选择文件夹扫描")
                 }
             }
         }
@@ -596,34 +483,6 @@ private fun StatusPill(text: String) {
     )
 }
 
-@Composable
-private fun EmptyLibrary(hasAny: Boolean, onPickFile: () -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 40.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Icon(
-            if (hasAny) painterResource(R.drawable.ic_material_search) else painterResource(R.drawable.ic_material_folder),
-            contentDescription = null,
-            modifier = Modifier.size(42.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Text(
-            if (hasAny) "没有匹配的网页" else "还没有发现离线网页",
-            style = MaterialTheme.typography.titleMedium
-        )
-        Text(
-            if (hasAny) "换个关键词或筛选条件。" else "可以扫描 Downloads，也可以直接打开 MHTML / HTML / 无后缀网页文件。",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        if (!hasAny) TextButton(onClick = onPickFile) { Text("打开一个文件") }
-    }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ReaderScreen(
@@ -643,6 +502,15 @@ private fun ReaderScreen(
     var charsetOverride by rememberSaveable(loaded.item.id) { mutableStateOf<String?>(null) }
     var scriptsEnabled by rememberSaveable(loaded.item.id) { mutableStateOf(false) }
     var blockedUrl by remember { mutableStateOf<String?>(null) }
+    val focus = LocalFocusManager.current
+    val closeSearch: () -> Unit = {
+        focus.clearFocus()
+        showSearch = false
+        searchQuery = ""
+        activeMatch = 0
+        matchCount = 0
+    }
+    BackHandler(enabled = showSearch && !showSettings, onBack = closeSearch)
 
     LaunchedEffect(blockedUrl) {
         val url = blockedUrl ?: return@LaunchedEffect
@@ -667,7 +535,7 @@ private fun ReaderScreen(
             Column {
                 CenterAlignedTopAppBar(
                     navigationIcon = {
-                        IconButton(onClick = onBack) {
+                        IconButton(onClick = if (showSearch) closeSearch else onBack) {
                             Icon(painterResource(R.drawable.ic_material_arrow_back), contentDescription = "返回")
                         }
                     },
@@ -692,8 +560,7 @@ private fun ReaderScreen(
                         FilledTonalIconToggleButton(
                             checked = showSearch,
                             onCheckedChange = {
-                                showSearch = it
-                                if (!it) searchQuery = ""
+                                if (it) showSearch = true else closeSearch()
                             }
                         ) {
                             Icon(painterResource(R.drawable.ic_material_search), contentDescription = "页内搜索")
@@ -718,10 +585,7 @@ private fun ReaderScreen(
                             findForward = true
                             findStep++
                         },
-                        onClose = {
-                            showSearch = false
-                            searchQuery = ""
-                        }
+                        onClose = closeSearch
                     )
                 }
             }
@@ -775,6 +639,9 @@ private fun PageSearchBar(
     onNext: () -> Unit,
     onClose: () -> Unit
 ) {
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    val canMove = query.isNotBlank() && total > 0
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -785,21 +652,21 @@ private fun PageSearchBar(
         OutlinedTextField(
             value = query,
             onValueChange = onQuery,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1f).focusRequester(focusRequester),
             singleLine = true,
             placeholder = { Text("在页面中查找") },
             leadingIcon = { Icon(painterResource(R.drawable.ic_material_search), contentDescription = null) },
             supportingText = if (query.isNotEmpty()) {
                 { Text(if (total > 0) "$active / $total" else "没有匹配") }
             } else null,
-            keyboardOptions = KeyboardOptions.Default,
-            keyboardActions = KeyboardActions(onSearch = { onNext() }),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { if (canMove) onNext() }),
             shape = MaterialTheme.shapes.large
         )
-        IconButton(onClick = onPrevious, enabled = query.isNotBlank()) {
+        IconButton(onClick = onPrevious, enabled = canMove) {
             Icon(painterResource(R.drawable.ic_material_keyboard_arrow_up), contentDescription = "上一个")
         }
-        IconButton(onClick = onNext, enabled = query.isNotBlank()) {
+        IconButton(onClick = onNext, enabled = canMove) {
             Icon(painterResource(R.drawable.ic_material_keyboard_arrow_down), contentDescription = "下一个")
         }
         IconButton(onClick = onClose) {
