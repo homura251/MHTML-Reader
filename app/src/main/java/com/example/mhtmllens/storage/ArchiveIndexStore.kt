@@ -149,6 +149,6 @@ class ArchiveIndexStore(context: Context) {
     }
 
     private companion object {
-        const val DETECTOR_VERSION = 1
+        const val DETECTOR_VERSION = 2
     }
 }

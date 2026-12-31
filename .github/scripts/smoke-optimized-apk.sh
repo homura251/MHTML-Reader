@@ -194,7 +194,14 @@ library_has() {
 adb shell input keyevent 4
 library_has "$fixture_title" '全部 1'
 adb shell rm -f "$fixture_path"
-printf '<!doctype html><html><head><meta charset="UTF-8"><title>增量新网页</title></head><body>保留中文</body></html>\n' > "$tmp/increment.html"
+# Put the only visible body text well beyond both the probe and a data URL.
+python3 - "$tmp/increment.html" <<'PYHTML'
+import sys
+with open(sys.argv[1], 'w', encoding='utf-8') as page:
+    page.write('<!doctype html><html><head><meta charset="UTF-8"><title>增量新网页</title><!--')
+    page.write('x' * (16 * 1024 * 1024))
+    page.write('--></head><body><p>大文件末尾中文</p></body></html>')
+PYHTML
 adb push "$tmp/increment.html" /sdcard/Download/ci-increment.html
 tap_label "$report/window.xml" '扫描 Downloads'
 library_has '增量新网页' '全部 1'
@@ -205,6 +212,17 @@ fi
 cp "$report/window.xml" "$report/incremental.xml"
 adb exec-out screencap -p > "$report/incremental-light.png"
 echo 'PASS incremental add/remove with cached folder state' | tee -a "$report/checks.txt"
+
+tap_label "$report/window.xml" '增量新网页'
+for _ in $(seq 1 16); do
+  if ui_state && grep -Fq '大文件末尾中文' "$report/window.xml"; then break; fi
+  sleep 1
+done
+grep -Fq '大文件末尾中文' "$report/window.xml"
+cp "$report/window.xml" "$report/large-html.xml"
+echo 'PASS WebView rendered the end of a large standalone HTML document' | tee -a "$report/checks.txt"
+adb shell input keyevent 4
+library_has '增量新网页' '全部 1'
 
 adb shell rm -f /sdcard/Download/ci-increment.html "$decoy_path"
 [[ -z "$(adb shell 'find /sdcard/Download -type f -print -quit' | tr -d '\r')" ]]

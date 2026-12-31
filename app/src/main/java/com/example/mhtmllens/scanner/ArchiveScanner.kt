@@ -172,35 +172,12 @@ class ArchiveScanner(private val context: Context) {
         )
     }
 
-    suspend fun verify(item: ArchiveItem): Boolean = withContext(Dispatchers.IO) {
-        val input = open(item) ?: throw IOException("无法读取文件")
-        input.use { stream ->
-            val prefix = ArchiveSignature.readCandidate(stream) ?: return@use false
-            detectFormat(prefix, item.displayName) == item.format
-        }
-    }
-
-    private fun open(item: ArchiveItem): InputStream? = when (item.access) {
-        ArchiveAccess.FILE -> FileInputStream(item.file)
-        ArchiveAccess.CONTENT -> resolver.openInputStream(item.uri)
-    }
-
-    fun readArchiveBytes(item: ArchiveItem): ByteArray {
-        val input = open(item) ?: error("无法读取文件")
-        input.use { stream ->
-            val out = ByteArrayOutputStream()
-            val buffer = ByteArray(64 * 1024)
-            var total = 0L
-            while (true) {
-                val read = stream.read(buffer)
-                if (read <= 0) break
-                total += read
-                if (total > MAX_ARCHIVE_BYTES) {
-                    throw IllegalArgumentException("文件超过 ${MAX_ARCHIVE_BYTES / 1024 / 1024} MB 安全上限")
-                }
-                out.write(buffer, 0, read)
+    suspend fun readDocument(item: ArchiveItem): MhtmlParser.Document? = withContext(Dispatchers.IO) {
+        readDocument(item) {
+            when (item.access) {
+                ArchiveAccess.FILE -> FileInputStream(item.file)
+                ArchiveAccess.CONTENT -> resolver.openInputStream(item.uri) ?: throw IOException("无法读取文件")
             }
-            return out.toByteArray()
         }
     }
 
@@ -267,9 +244,9 @@ class ArchiveScanner(private val context: Context) {
         modified: Long,
         open: () -> InputStream
     ): ArchiveItem? {
-        if (size in 0L..5L || size > MAX_ARCHIVE_BYTES) return null
+        if (size in 0L..5L) return null
         val prefix = open().use { ArchiveSignature.readCandidate(it) } ?: return null
-        val format = detectFormat(prefix, name) ?: return null
+        val format = detectFormat(prefix, name, size) ?: return null
         val title = when (format) {
             ArchiveFormat.MHTML -> MhtmlParser.previewTitle(prefix)
             ArchiveFormat.HTML -> MhtmlParser.previewHtmlTitle(prefix, allowHtmlFragment = hasKnownExtension(name, format))
@@ -289,13 +266,6 @@ class ArchiveScanner(private val context: Context) {
         )
     }
 
-    private fun detectFormat(prefix: ByteArray, name: String): ArchiveFormat? =
-        when (ArchiveSignature.detect(prefix, allowHtmlFragment = hasKnownExtension(name, ArchiveFormat.HTML))) {
-            ArchiveSignature.Format.MHTML -> ArchiveFormat.MHTML
-            ArchiveSignature.Format.HTML -> ArchiveFormat.HTML
-            null -> null
-        }
-
     private fun snapshotLocation(prefix: ByteArray): String? {
         val text = prefix.toString(Charsets.ISO_8859_1)
             .substringBefore("\r\n\r\n").substringBefore("\n\n")
@@ -304,15 +274,49 @@ class ArchiveScanner(private val context: Context) {
             .find(text)?.groupValues?.getOrNull(1)?.trim()
     }
 
-    private fun hasKnownExtension(name: String, format: ArchiveFormat): Boolean {
-        val lower = name.lowercase(Locale.ROOT)
-        return when (format) {
-            ArchiveFormat.MHTML -> lower.endsWith(".mhtml") || lower.endsWith(".mht")
-            ArchiveFormat.HTML -> lower.endsWith(".html") || lower.endsWith(".htm")
-        }
-    }
-
     companion object {
+        internal fun readDocument(item: ArchiveItem, open: () -> InputStream): MhtmlParser.Document? {
+            val prefix = open().use { ArchiveSignature.readCandidate(it) } ?: return null
+            if (detectFormat(prefix, item.displayName, item.sizeBytes) != item.format) return null
+            return when (item.format) {
+                ArchiveFormat.HTML -> MhtmlParser.HtmlDocument(prefix, item.displayName, open)
+                ArchiveFormat.MHTML -> MhtmlParser.parse(readArchiveBytes(open()))
+            }
+        }
+
+        internal fun detectFormat(prefix: ByteArray, name: String, size: Long): ArchiveFormat? =
+            when (ArchiveSignature.detect(prefix, allowHtmlFragment = hasKnownExtension(name, ArchiveFormat.HTML))) {
+                ArchiveSignature.Format.MHTML -> ArchiveFormat.MHTML.takeIf { size <= MAX_ARCHIVE_BYTES }
+                ArchiveSignature.Format.HTML -> ArchiveFormat.HTML
+                null -> null
+            }
+
+        private fun hasKnownExtension(name: String, format: ArchiveFormat): Boolean {
+            val lower = name.lowercase(Locale.ROOT)
+            return when (format) {
+                ArchiveFormat.MHTML -> lower.endsWith(".mhtml") || lower.endsWith(".mht")
+                ArchiveFormat.HTML -> lower.endsWith(".html") || lower.endsWith(".htm")
+            }
+        }
+
+        private fun readArchiveBytes(input: InputStream): ByteArray {
+            input.use { stream ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > MAX_ARCHIVE_BYTES) {
+                        throw IllegalArgumentException("文件超过 ${MAX_ARCHIVE_BYTES / 1024 / 1024} MB 安全上限")
+                    }
+                    out.write(buffer, 0, read)
+                }
+                return out.toByteArray()
+            }
+        }
+
         private const val CONTENT_PREFIX = "content:"
         private const val MAX_DEPTH = 16
         private val CHILD_COLUMNS = arrayOf(

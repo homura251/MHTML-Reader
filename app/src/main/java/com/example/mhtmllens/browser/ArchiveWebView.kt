@@ -18,8 +18,10 @@ import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 
-private data class BrowserTag(
-    var archiveIdentity: Int = 0,
+private const val LOCAL_DOCUMENT_URL = "https://mhtml.invalid/"
+
+private class BrowserTag(
+    var document: MhtmlParser.Document? = null,
     var charset: String = "",
     var scripts: Boolean = false,
     var search: String = "",
@@ -29,7 +31,7 @@ private data class BrowserTag(
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun ArchiveWebView(
-    archive: MhtmlParser.Archive,
+    archive: MhtmlParser.Document,
     modifier: Modifier = Modifier,
     charsetOverride: String? = null,
     javaScriptEnabled: Boolean = false,
@@ -61,7 +63,6 @@ fun ArchiveWebView(
                     mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     mediaPlaybackRequiresUserGesture = true
                 }
-                webViewClient = ArchiveClient(archive, onBlockedLink)
                 setFindListener { activeMatchOrdinal, numberOfMatches, _ ->
                     onFindResult(activeMatchOrdinal, numberOfMatches)
                 }
@@ -71,22 +72,20 @@ fun ArchiveWebView(
         update = { webView ->
             val tag = (webView.tag as? BrowserTag) ?: BrowserTag().also { webView.tag = it }
             val chosenCharset = charsetOverride ?: archive.rootCharset
-            val archiveIdentity = System.identityHashCode(archive)
 
             webView.settings.javaScriptEnabled = javaScriptEnabled
             webView.settings.domStorageEnabled = javaScriptEnabled
-            val currentClient = webView.webViewClient
-            if (currentClient !is ArchiveClient || currentClient.archive !== archive) {
-                webView.webViewClient = ArchiveClient(archive, onBlockedLink)
-            }
-
-            if (tag.archiveIdentity != archiveIdentity || tag.charset != chosenCharset || tag.scripts != javaScriptEnabled) {
-                tag.archiveIdentity = archiveIdentity
+            if (tag.document !== archive || tag.charset != chosenCharset || tag.scripts != javaScriptEnabled) {
+                tag.document = archive
                 tag.charset = chosenCharset
                 tag.scripts = javaScriptEnabled
                 tag.search = ""
                 tag.findStep = Int.MIN_VALUE
-                loadPartAsDocument(webView, archive.root, archive.rootUrl, chosenCharset)
+                webView.webViewClient = ArchiveClient(archive, chosenCharset, onBlockedLink)
+                when (archive) {
+                    is MhtmlParser.HtmlDocument -> webView.loadUrl(LOCAL_DOCUMENT_URL)
+                    is MhtmlParser.Archive -> loadPartAsDocument(webView, archive.root, archive.rootUrl, chosenCharset)
+                }
             }
 
             if (tag.search != searchQuery) {
@@ -107,16 +106,14 @@ fun ArchiveWebView(
 }
 
 private class ArchiveClient(
-    val archive: MhtmlParser.Archive,
+    private val archive: MhtmlParser.Document,
+    private val charset: String,
     private val onBlockedLink: (String) -> Unit
 ) : WebViewClient() {
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-        return intercept(request.url.toString())
+        return intercept(request.url.toString(), request.isForMainFrame)
     }
-
-    @Suppress("DEPRECATION")
-    override fun shouldInterceptRequest(view: WebView, url: String): WebResourceResponse? = intercept(url)
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         if (!request.isForMainFrame) return false
@@ -129,12 +126,12 @@ private class ArchiveClient(
     private fun handleNavigation(view: WebView, url: String): Boolean {
         if (url.startsWith("about:") || url.startsWith("data:") || url.startsWith("blob:")) return false
 
-        val rootWithoutFragment = archive.rootUrl?.substringBefore('#')
-        if (rootWithoutFragment != null && url.substringBefore('#') == rootWithoutFragment && '#' in url) {
+        val rootWithoutFragment = archive.rootUrl?.substringBefore('#') ?: LOCAL_DOCUMENT_URL
+        if (url.substringBefore('#') == rootWithoutFragment && '#' in url) {
             return false
         }
 
-        val archived = archive.findPart(url)
+        val archived = (archive as? MhtmlParser.Archive)?.findPart(url)
         if (archived != null && archived.mimeType.equals("text/html", ignoreCase = true)) {
             loadPartAsDocument(view, archived, archived.contentLocation ?: url, archived.charsetName)
             return true
@@ -147,9 +144,25 @@ private class ArchiveClient(
         return true
     }
 
-    private fun intercept(url: String): WebResourceResponse? {
+    private fun intercept(url: String, mainFrame: Boolean): WebResourceResponse? {
+        if (mainFrame && archive is MhtmlParser.HtmlDocument && url.substringBefore('#') == LOCAL_DOCUMENT_URL) {
+            // WebView reads and closes the stream on its worker thread. The response
+            // charset takes precedence over meta tags without rewriting the whole file.
+            val input = try {
+                archive.openStream()
+            } catch (_: Exception) {
+                return WebResourceResponse(
+                    "text/plain", "UTF-8", 500, "Read error", emptyMap(),
+                    ByteArrayInputStream("无法读取文件，请重新打开。".toByteArray())
+                )
+            }
+            return WebResourceResponse(
+                "text/html", charset, 200, "OK", mapOf("Cache-Control" to "no-store"), input
+            )
+        }
+
         val scheme = runCatching { Uri.parse(url).scheme?.lowercase(Locale.ROOT) }.getOrNull()
-        val part = archive.findPart(url)
+        val part = (archive as? MhtmlParser.Archive)?.findPart(url)
         if (part != null) return responseFor(part)
 
         // MHTML viewer is offline by design. An archive cannot silently call the network.
@@ -207,7 +220,7 @@ private fun loadPartAsDocument(
             val scheme = runCatching { Uri.parse(it).scheme?.lowercase(Locale.ROOT) }.getOrNull()
             scheme == "http" || scheme == "https"
         }
-        ?: "https://mhtml.invalid/"
+        ?: LOCAL_DOCUMENT_URL
 
     // loadDataWithBaseURL expects the HTML string itself when baseUrl is HTTP(S).
     // The encoding argument is ignored in that mode, so passing Base64 here would

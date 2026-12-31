@@ -30,11 +30,20 @@ The test explicitly checks that the decoded root HTML contains `你好！看起�
 - Resources not contained in the archive are returned as offline/404 for HTTP(S).
 - Main-frame `file://`, `content://`, `intent://`, and custom-scheme navigation is blocked.
 - Only explicit user action can hand an HTTP(S) link to an external browser.
-- Archive reads are bounded to 256 MB.
+- MHTML reads are bounded to 256 MiB. Standalone HTML uses a 32 KiB probe and streams the body to WebView.
 
-## Build validation boundary
+## Large standalone HTML
 
-The parser core was compiled and executed with `kotlinc` in the generation environment. A full Android APK build was not run because this environment does not include an Android SDK or a Gradle installation/wrapper binary. The project pins AGP/Gradle/Compose versions in its build files so Android Studio can resolve and build it in a normal Android development environment.
+The debug APK built with Gradle 9.5.0 and Android SDK 37.1. The JVM tests in
+`HtmlDocumentTest` check the 32 KiB probe, reopening and reading through the end
+of a simulated 300 MiB HTML stream, charset detection at a split UTF-8 character,
+and the separate MHTML size limit. A local file check with a 32 MiB JVM heap also
+read all 314,572,872 bytes of a generated HTML file and verified its final Chinese
+text with both known and unknown file sizes.
+
+These checks cover the reader's input stream. Rendering depends on WebView and
+device memory. The Android smoke script checks visible text after a 16 MiB HTML
+comment. That device check has not been run locally.
 
 ## R8 release validation
 

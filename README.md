@@ -10,7 +10,8 @@
 - **扫描 Downloads 或所选文件夹**：Android 11+ 在用户授予“所有文件访问”后递归扫描 `Download/`，各版本也可用系统选择器（SAF）扫描授权文件夹。首次必须枚举并检查文件；之后同时缓存命中和未命中的文件，大小和修改时间未变化时不再读内容。有些提供方不返回可靠元数据，这些文件仍会检查。
 - **直接打开任意文件**：文件选择器使用 `*/*`，所以无后缀 Chrome 存档也可以选择；打开后再做内容 sniff。
 - **正确处理 MHTML MIME**：支持 quoted-printable、base64、7bit/8bit/binary，按 MIME boundary 拆分资源。
-- **编码不靠 WebView 猜**：根 HTML 的字符集优先级是 `Content-Type charset` → BOM → HTML `<meta charset>` → 严格 UTF-8；解析成 Unicode 后统一重新输出 UTF-8，并注入第一条 `<meta charset="utf-8">`。
+- **大文件读取**：独立 HTML / HTM 只用前 32 KiB 识别格式、编码和标题，正文通过离线响应流交给 WebView，不受 256 MiB 上限限制。标题不在探测范围内时显示文件名。复杂页面的渲染仍受设备内存限制。MHTML / MHT 需要在内存中拆分资源，保留 256 MiB 上限。
+- **MHTML 编码**：根 HTML 的字符集优先级是 `Content-Type charset` → BOM → HTML `<meta charset>` → 严格 UTF-8；解析成 Unicode 后统一重新输出 UTF-8，并注入第一条 `<meta charset="utf-8">`。
 - **编码人工覆盖**：UTF-8、GB18030/GBK、Big5、Shift_JIS、EUC-KR、Windows-1252。
 - **完整离线资源**：HTML/CSS/图片等通过 `Content-Location` / `Content-ID` 映射给 WebView，不需要把源文件重命名成 `.mhtml`。
 - **默认安全**：应用不声明 `INTERNET` 权限；WebView 禁止 file/content 访问；JavaScript 默认关闭；未包含在存档中的 HTTP/HTTPS 请求返回离线 404；主页面的 file/content/intent/自定义协议跳转也会被拦截。

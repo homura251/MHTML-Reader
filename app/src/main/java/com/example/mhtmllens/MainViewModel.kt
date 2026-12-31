@@ -9,7 +9,6 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.mhtmllens.mhtml.MhtmlParser
 import com.example.mhtmllens.model.ArchiveAccess
-import com.example.mhtmllens.model.ArchiveFormat
 import com.example.mhtmllens.model.ArchiveItem
 import com.example.mhtmllens.scanner.ArchiveScanner
 import com.example.mhtmllens.storage.ArchiveIndexSnapshot
@@ -25,7 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-data class LoadedArchive(val item: ArchiveItem, val archive: MhtmlParser.Archive)
+data class LoadedArchive(val item: ArchiveItem, val archive: MhtmlParser.Document)
 
 data class AppUiState(
     val archives: List<ArchiveItem> = emptyList(),
@@ -155,9 +154,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun open(item: ArchiveItem) {
         viewModelScope.launch {
             _ui.update { it.copy(loadingId = item.id, error = null) }
-            val valid = runCatching { scanner.verify(item) }
-            valid.onFailure { if (it is CancellationException) throw it }
-            if (valid.getOrNull() == false) {
+            val archive = runCatching { scanner.readDocument(item) }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                _ui.update { it.copy(loadingId = null, error = "打开失败：${e.userMessage()}") }
+                return@launch
+            }
+            if (archive == null) {
                 val remaining = snapshot.archives.filterNot { it.id == item.id }
                 snapshot = snapshot.copy(archives = remaining)
                 persistSnapshot()
@@ -166,42 +168,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 return@launch
             }
-            val parsed = runCatching {
-                valid.getOrThrow()
-                withContext(Dispatchers.IO) {
-                    val bytes = scanner.readArchiveBytes(item)
-                    when (item.format) {
-                        ArchiveFormat.MHTML -> MhtmlParser.parse(bytes)
-                        ArchiveFormat.HTML -> MhtmlParser.parseHtml(
-                            bytes = bytes,
-                            fallbackTitle = item.displayName
-                        )
-                    }
-                }
-            }
-
-            parsed.onSuccess { archive ->
-                val updated = snapshot.archives.map { old ->
-                    if (old.id == item.id && archive.title.isNotBlank()) {
-                        old.copy(
-                            title = archive.title,
-                            sourceUrl = archive.rootUrl ?: old.sourceUrl
-                        )
-                    } else old
-                }
-                snapshot = snapshot.copy(archives = updated)
-                persistSnapshot()
-                val selectedItem = updated.firstOrNull { it.id == item.id } ?: item
-                _ui.update {
-                    it.copy(
-                        loadingId = null,
-                        selected = LoadedArchive(selectedItem, archive),
-                        archives = updated
+            val updated = snapshot.archives.map { old ->
+                if (old.id == item.id && archive.title.isNotBlank()) {
+                    old.copy(
+                        title = archive.title,
+                        sourceUrl = archive.rootUrl ?: old.sourceUrl
                     )
-                }
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
-                _ui.update { it.copy(loadingId = null, error = "打开失败：${e.userMessage()}") }
+                } else old
+            }
+            snapshot = snapshot.copy(archives = updated)
+            persistSnapshot()
+            val selectedItem = updated.firstOrNull { it.id == item.id } ?: item
+            _ui.update {
+                it.copy(
+                    loadingId = null,
+                    selected = LoadedArchive(selectedItem, archive),
+                    archives = updated
+                )
             }
         }
     }

@@ -1,11 +1,11 @@
 package com.example.mhtmllens.mhtml
 
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.URI
 import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
+import java.nio.CharBuffer
 import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.Locale
@@ -19,6 +19,25 @@ import java.util.Locale
  */
 object MhtmlParser {
 
+    sealed interface Document {
+        val rootCharset: String
+        val rootUrl: String?
+        val title: String
+    }
+
+    // Only metadata and a repeatable source survive the probe. Each WebView
+    // load owns a fresh stream, including reloads after an encoding change.
+    class HtmlDocument(
+        prefix: ByteArray,
+        fallbackTitle: String,
+        val openStream: () -> InputStream
+    ) : Document {
+        private val charset = detectCharset(null, prefix, "text/html", isProbe = true)
+        override val rootCharset = charset.name()
+        override val rootUrl: String? = null
+        override val title = extractTitle(decodeText(prefix, charset)).ifBlank { fallbackTitle }
+    }
+
     data class Part(
         val mimeType: String,
         val charsetName: String?,
@@ -31,14 +50,14 @@ object MhtmlParser {
     data class Archive(
         val root: Part,
         val rootHtml: String,
-        val rootCharset: String,
-        val rootUrl: String?,
-        val title: String,
+        override val rootCharset: String,
+        override val rootUrl: String?,
+        override val title: String,
         val subject: String?,
         val snapshotUrl: String?,
         val parts: List<Part>,
         val aliases: Map<String, Part>
-    ) {
+    ) : Document {
         fun findPart(url: String): Part? {
             val key = normalizeUrl(url)
             return aliases[key]
@@ -128,7 +147,7 @@ object MhtmlParser {
 
     fun previewHtmlTitle(prefix: ByteArray, allowHtmlFragment: Boolean = false): String? {
         if (!ArchiveSignature.isHtml(prefix, allowHtmlFragment)) return null
-        val charset = detectCharset(null, prefix, "text/html")
+        val charset = detectCharset(null, prefix, "text/html", isProbe = true)
         return extractTitle(decodeText(prefix, charset)).takeIf { it.isNotBlank() }
     }
 
@@ -255,7 +274,12 @@ object MhtmlParser {
         }).trim()
     }
 
-    private fun detectCharset(contentType: String?, bytes: ByteArray, mimeType: String): Charset {
+    private fun detectCharset(
+        contentType: String?,
+        bytes: ByteArray,
+        mimeType: String,
+        isProbe: Boolean = false
+    ): Charset {
         parameter(contentType.orEmpty(), "charset")?.let(::safeCharset)?.let { return it }
 
         if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
@@ -270,7 +294,7 @@ object MhtmlParser {
                 .find(probe)?.groupValues?.getOrNull(1)?.let(::safeCharset)?.let { return it }
         }
 
-        if (isStrictUtf8(bytes)) return StandardCharsets.UTF_8
+        if (isStrictUtf8(bytes, isProbe && bytes.size == ArchiveSignature.PROBE_BYTES)) return StandardCharsets.UTF_8
         return safeCharset("windows-1252") ?: StandardCharsets.ISO_8859_1
     }
 
@@ -280,14 +304,16 @@ object MhtmlParser {
         null
     }
 
-    private fun isStrictUtf8(bytes: ByteArray): Boolean = try {
-        StandardCharsets.UTF_8.newDecoder()
-            .onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT)
-            .decode(ByteBuffer.wrap(bytes))
-        true
-    } catch (_: CharacterCodingException) {
-        false
+    private fun isStrictUtf8(bytes: ByteArray, mayContinue: Boolean): Boolean {
+        // A bounded probe may stop in the middle of a multibyte character.
+        val decoder = StandardCharsets.UTF_8.newDecoder()
+        val input = ByteBuffer.wrap(bytes)
+        val output = CharBuffer.allocate(4096)
+        while (true) {
+            val result = decoder.decode(input, output, !mayContinue)
+            if (!result.isOverflow) return !result.isError
+            output.clear()
+        }
     }
 
     private fun decodeText(bytes: ByteArray, charset: Charset): String {
