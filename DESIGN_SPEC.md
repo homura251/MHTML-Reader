@@ -20,7 +20,7 @@ Reader：
 1. Top app bar：网页标题 + 原始域名。
 2. Web content：占据最大视觉面积。
 3. Search：只在显式触发时展开。
-4. Bottom status：离线状态、当前编码、脚本状态；均为低强调 AssistChip。
+4. Bottom status：联网权限、当前编码、脚本状态；均为低强调 AssistChip。
 5. Settings：Modal bottom sheet，避免长期占用网页空间。
 
 ## 3. 色彩
@@ -37,7 +37,7 @@ Reader：
 - `headlineLarge/headlineSmall`：Semibold，首页主信息。
 - `titleLarge/titleMedium`：Semibold/Medium，页面与文件标题。
 - `bodyMedium/bodySmall`：正文与来源信息。
-- `labelSmall/labelMedium`：格式、日期、离线/编码状态。
+- `labelSmall/labelMedium`：格式、日期、联网/编码状态。
 
 不自行缩小系统字体，也不覆盖用户字体缩放。
 
@@ -48,12 +48,12 @@ Reader：
 - Search：AnimatedVisibility 展开/收起；WebView 使用原生 find listener 返回“当前/总数”。
 - Press：Material 组件原生 ripple；主按钮使用 ButtonDefaults.shapes() 变形，筛选使用 FilledTonalToggleButton。
 - Scroll：Compose LazyColumn 保留系统 stretch overscroll。
-- 错误与外链：Snackbar，不打断页面；外链需要用户显式点击“浏览器打开”。
+- 点击未收录的网页链接时由系统浏览器打开，打开失败时使用 Snackbar 提示。
 
 ## 6. 安全与信任设计
 
-- 阅读器始终显示“离线”状态，不让用户误以为页面是在线网站。
-- JavaScript 默认关闭并可见展示状态。
+- 阅读器标明“可联网”，表示允许加载网络资源，不代表当前有网络连接。
+- JavaScript 默认开启，可在阅读设置里关闭。
 - 变更编码是可逆的即时设置，不修改源文件。
 - 扫描只读取，不重命名、不移动 Chrome 下载文件。
 - 自动扫描的高权限在首屏解释用途，单文件模式可以绕开该权限。

@@ -53,7 +53,12 @@ lines = [
     'Content-Location: https://example.org/offline',
     '',
     f'<!doctype html><html><head><title>{title}</title></head>',
-    '<body><p>离线正文</p><img alt="离线测试图" src="https://example.org/pixel.png"></body></html>',
+    '<body><p id="status">离线正文</p><img alt="离线测试图" src="pixel.png">',
+    '<script>window.addEventListener("load", () => {',
+    '  if (document.images[0].naturalWidth === 32) {',
+    '    document.getElementById("status").textContent = "存档脚本和图片已加载";',
+    '  }',
+    '});</script></body></html>',
     '--ci-synthetic-archive',
     'Content-Type: image/png',
     'Content-Transfer-Encoding: base64',
@@ -140,7 +145,8 @@ adb shell input tap "$tap_x" "$tap_y"
 
 seen_reader=false
 for _ in $(seq 1 12); do
-  if ui_state && grep -Fq '阅读设置' "$report/window.xml"; then
+  if ui_state && grep -Fq '阅读设置' "$report/window.xml" &&
+     grep -Fq '存档脚本和图片已加载' "$report/window.xml"; then
     seen_reader=true
     break
   fi
@@ -155,7 +161,7 @@ if grep -Fq "Process: $package," "$report/crash.log"; then
   echo 'The optimized APK crashed during smoke testing' >&2
   exit 1
 fi
-printf '%s\n' 'PASS optimized APK cold launch, archive scan, false-positive check, and reader entry' | tee "$report/checks.txt"
+printf '%s\n' 'PASS optimized APK cold launch, extensionless MHTML, archived image and script execution' | tee "$report/checks.txt"
 
 # Additional scenarios use only files and device settings on this disposable emulator.
 # No app-side fixture, artificial wait, or debug-only code is injected.
@@ -200,7 +206,11 @@ import sys
 with open(sys.argv[1], 'w', encoding='utf-8') as page:
     page.write('<!doctype html><html><head><meta charset="UTF-8"><title>增量新网页</title><!--')
     page.write('x' * (16 * 1024 * 1024))
-    page.write('--></head><body><p>大文件末尾中文</p></body></html>')
+    page.write("""--></head><body><p id="result">等待脚本</p>
+        <script>
+          localStorage.setItem("ci-test", "大文件末尾中文");
+          document.getElementById("result").textContent = localStorage.getItem("ci-test");
+        </script></body></html>""")
 PYHTML
 adb push "$tmp/increment.html" /sdcard/Download/ci-increment.html
 tap_label "$report/window.xml" '扫描 Downloads'
@@ -220,7 +230,7 @@ for _ in $(seq 1 16); do
 done
 grep -Fq '大文件末尾中文' "$report/window.xml"
 cp "$report/window.xml" "$report/large-html.xml"
-echo 'PASS WebView rendered the end of a large standalone HTML document' | tee -a "$report/checks.txt"
+echo 'PASS JavaScript and DOM storage at the end of a large standalone HTML document' | tee -a "$report/checks.txt"
 adb shell input keyevent 4
 library_has '增量新网页' '全部 1'
 

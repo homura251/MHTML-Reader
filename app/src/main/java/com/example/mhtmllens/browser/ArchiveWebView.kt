@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.graphics.Color
 import android.net.Uri
 import android.view.ViewGroup
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -16,14 +17,11 @@ import com.example.mhtmllens.mhtml.MhtmlParser
 import java.io.ByteArrayInputStream
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
-import java.util.Locale
-
-private const val LOCAL_DOCUMENT_URL = "https://mhtml.invalid/"
 
 private class BrowserTag(
-    var document: MhtmlParser.Document? = null,
+    var page: ReaderPage? = null,
     var charset: String = "",
-    var scripts: Boolean = false,
+    var scripts: Boolean = true,
     var search: String = "",
     var findStep: Int = Int.MIN_VALUE
 )
@@ -34,12 +32,12 @@ fun ArchiveWebView(
     archive: MhtmlParser.Document,
     modifier: Modifier = Modifier,
     charsetOverride: String? = null,
-    javaScriptEnabled: Boolean = false,
+    javaScriptEnabled: Boolean = true,
     searchQuery: String = "",
     findStep: Int = 0,
     findForward: Boolean = true,
     onFindResult: (active: Int, total: Int) -> Unit = { _, _ -> },
-    onBlockedLink: (String) -> Unit = {}
+    onOpenLink: (Uri) -> Unit = {}
 ) {
     AndroidView(
         modifier = modifier,
@@ -54,6 +52,7 @@ fun ArchiveWebView(
                 settings.apply {
                     this.javaScriptEnabled = scriptsEnabled
                     domStorageEnabled = scriptsEnabled
+                    blockNetworkLoads = false
                     allowFileAccess = false
                     allowContentAccess = false
                     setSupportZoom(true)
@@ -63,6 +62,7 @@ fun ArchiveWebView(
                     mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     mediaPlaybackRequiresUserGesture = true
                 }
+                webChromeClient = WebChromeClient()
                 setFindListener { activeMatchOrdinal, numberOfMatches, _ ->
                     onFindResult(activeMatchOrdinal, numberOfMatches)
                 }
@@ -75,17 +75,15 @@ fun ArchiveWebView(
 
             webView.settings.javaScriptEnabled = javaScriptEnabled
             webView.settings.domStorageEnabled = javaScriptEnabled
-            if (tag.document !== archive || tag.charset != chosenCharset || tag.scripts != javaScriptEnabled) {
-                tag.document = archive
+            if (tag.page?.document !== archive || tag.charset != chosenCharset || tag.scripts != javaScriptEnabled) {
+                val page = tag.page?.takeIf { it.document === archive } ?: ReaderPage(archive)
+                tag.page = page
                 tag.charset = chosenCharset
                 tag.scripts = javaScriptEnabled
                 tag.search = ""
                 tag.findStep = Int.MIN_VALUE
-                webView.webViewClient = ArchiveClient(archive, chosenCharset, onBlockedLink)
-                when (archive) {
-                    is MhtmlParser.HtmlDocument -> webView.loadUrl(LOCAL_DOCUMENT_URL)
-                    is MhtmlParser.Archive -> loadPartAsDocument(webView, archive.root, archive.rootUrl, chosenCharset)
-                }
+                webView.webViewClient = ArchiveClient(page, chosenCharset, onOpenLink)
+                webView.loadUrl(page.localUrl)
             }
 
             if (tag.search != searchQuery) {
@@ -106,9 +104,9 @@ fun ArchiveWebView(
 }
 
 private class ArchiveClient(
-    private val archive: MhtmlParser.Document,
+    private val page: ReaderPage,
     private val charset: String,
-    private val onBlockedLink: (String) -> Unit
+    private val onOpenLink: (Uri) -> Unit
 ) : WebViewClient() {
 
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -116,40 +114,40 @@ private class ArchiveClient(
     }
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-        if (!request.isForMainFrame) return false
-        return handleNavigation(view, request.url.toString())
-    }
-
-    @Suppress("DEPRECATION")
-    override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean = handleNavigation(view, url)
-
-    private fun handleNavigation(view: WebView, url: String): Boolean {
-        if (url.startsWith("about:") || url.startsWith("data:") || url.startsWith("blob:")) return false
-
-        val rootWithoutFragment = archive.rootUrl?.substringBefore('#') ?: LOCAL_DOCUMENT_URL
-        if (url.substringBefore('#') == rootWithoutFragment && '#' in url) {
-            return false
+        val uri = request.url
+        val url = uri.toString()
+        val web = uri.scheme == "http" || uri.scheme == "https"
+        when (uri.scheme) {
+            "about", "data", "blob" -> return false
+            "file", "content", "intent" -> return true
         }
+        if (!request.isForMainFrame) return !web && uri.scheme != "cid"
 
-        val archived = (archive as? MhtmlParser.Archive)?.findPart(url)
-        if (archived != null && archived.mimeType.equals("text/html", ignoreCase = true)) {
-            loadPartAsDocument(view, archived, archived.contentLocation ?: url, archived.charsetName)
+        if (page.isLocal(url)) return false
+        val base = page.document.rootUrl?.substringBefore('#')
+        if ('#' in url && url.substringBefore('#') == base) {
+            // A saved page's <base> also resolves fragment-only links against its source.
+            view.loadUrl(page.localUrl + "#" + url.substringAfter('#'))
             return true
         }
 
-        // Any navigation outside the archive is stopped here. This also prevents
-        // file://, content://, intent:// and custom schemes from escaping the
-        // offline viewer without an explicit user action in the host UI.
-        onBlockedLink(url)
+        val archived = page.findPart(url)
+        if (archived != null && archived.mimeType.equals("text/html", ignoreCase = true)) {
+            page.loadPartAsDocument(view, archived, archived.contentLocation ?: url, archived.charsetName)
+            return true
+        }
+
+        // Only a user click may launch a browser. Scripts and frames cannot
+        // launch another app or hand off a file, content or intent URI.
+        if (!uri.host.isNullOrBlank() && page.canOpenLink(url, request.hasGesture())) onOpenLink(uri)
         return true
     }
 
     private fun intercept(url: String, mainFrame: Boolean): WebResourceResponse? {
-        if (mainFrame && archive is MhtmlParser.HtmlDocument && url.substringBefore('#') == LOCAL_DOCUMENT_URL) {
-            // WebView reads and closes the stream on its worker thread. The response
-            // charset takes precedence over meta tags without rewriting the whole file.
-            val input = try {
-                archive.openStream()
+        if (mainFrame && page.isLocal(url)) {
+            // WebView reads and closes the stream on its worker thread.
+            val (encoding, input) = try {
+                page.openRoot(charset)
             } catch (_: Exception) {
                 return WebResourceResponse(
                     "text/plain", "UTF-8", 500, "Read error", emptyMap(),
@@ -157,26 +155,13 @@ private class ArchiveClient(
                 )
             }
             return WebResourceResponse(
-                "text/html", charset, 200, "OK", mapOf("Cache-Control" to "no-store"), input
+                "text/html", encoding, 200, "OK", mapOf("Cache-Control" to "no-store"), input
             )
         }
 
-        val scheme = runCatching { Uri.parse(url).scheme?.lowercase(Locale.ROOT) }.getOrNull()
-        val part = (archive as? MhtmlParser.Archive)?.findPart(url)
-        if (part != null) return responseFor(part)
-
-        // MHTML viewer is offline by design. An archive cannot silently call the network.
-        if (scheme == "http" || scheme == "https") {
-            return WebResourceResponse(
-                "text/plain",
-                "UTF-8",
-                404,
-                "Not in archive",
-                mapOf("Cache-Control" to "no-store"),
-                ByteArrayInputStream(ByteArray(0))
-            )
-        }
-        return null
+        // Archived resources win. Returning null lets WebView handle missing
+        // resources normally, including redirects, CORS and TLS checks.
+        return page.findPart(url)?.let(::responseFor)
     }
 
     private fun responseFor(part: MhtmlParser.Part): WebResourceResponse {
@@ -191,7 +176,12 @@ private class ArchiveClient(
                 part.mimeType,
                 "UTF-8",
                 ByteArrayInputStream(normalized.toByteArray(StandardCharsets.UTF_8))
-            )
+            ).apply {
+                // An archived iframe can also claim an arbitrary site's URL.
+                if (part.mimeType == "text/html") {
+                    responseHeaders = mapOf("Content-Security-Policy" to "sandbox allow-scripts allow-forms")
+                }
+            }
         } else {
             WebResourceResponse(
                 part.mimeType.ifBlank { "application/octet-stream" },
@@ -202,7 +192,7 @@ private class ArchiveClient(
     }
 }
 
-private fun loadPartAsDocument(
+private fun ReaderPage.loadPartAsDocument(
     webView: WebView,
     part: MhtmlParser.Part,
     baseUrl: String?,
@@ -214,40 +204,16 @@ private fun loadPartAsDocument(
         val charset = runCatching { Charset.forName(charsetName) }.getOrDefault(StandardCharsets.UTF_8)
         String(part.bytes, charset)
     }
-    val utf8Html = forceUtf8Html(html)
-    val documentUrl = baseUrl
-        ?.takeIf {
-            val scheme = runCatching { Uri.parse(it).scheme?.lowercase(Locale.ROOT) }.getOrNull()
-            scheme == "http" || scheme == "https"
-        }
-        ?: LOCAL_DOCUMENT_URL
+    val utf8Html = forceUtf8Html(html, baseTag(html, baseUrl))
 
     // loadDataWithBaseURL expects the HTML string itself when baseUrl is HTTP(S).
     // The encoding argument is ignored in that mode, so passing Base64 here would
     // make WebView display encoded/plain text instead of rendering the document.
     webView.loadDataWithBaseURL(
-        documentUrl,
+        localUrl,
         utf8Html,
         "text/html",
         null,
-        documentUrl
+        localUrl
     )
-}
-
-/**
- * WebView no longer has to guess the original character encoding. We decode the
- * source bytes ourselves and re-emit a UTF-8 document with an explicit, first meta.
- */
-private fun forceUtf8Html(html: String): String {
-    val withoutCharsetMeta = html.replace(
-        Regex("<meta\\b[^>]*(?:charset\\s*=|http-equiv\\s*=\\s*['\"]?content-type)[^>]*>", RegexOption.IGNORE_CASE),
-        ""
-    )
-    val head = Regex("<head\\b[^>]*>", RegexOption.IGNORE_CASE)
-    val match = head.find(withoutCharsetMeta)
-    return if (match != null) {
-        withoutCharsetMeta.replaceRange(match.range.last + 1, match.range.last + 1, "<meta charset=\"utf-8\">")
-    } else {
-        "<meta charset=\"utf-8\">$withoutCharsetMeta"
-    }
 }
