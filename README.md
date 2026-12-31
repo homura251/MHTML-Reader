@@ -2,7 +2,7 @@
 
 [![Android CI](https://github.com/homura251/MHTML-Reader/actions/workflows/android-ci.yml/badge.svg)](https://github.com/homura251/MHTML-Reader/actions/workflows/android-ci.yml)
 
-一个面向 Android 的离线 MHTML 扫描浏览器。重点解决 Android Chrome 保存网页时“文件没有 `.mhtml` 后缀”和部分查看器把 UTF-8 错读成 Latin-1/Windows-1252 的问题。
+一个面向 Android 的本地 HTML 和 MHTML 阅读器。重点解决 Android Chrome 保存网页时“文件没有 `.mhtml` 后缀”和部分查看器把 UTF-8 错读成 Latin-1/Windows-1252 的问题。
 
 ## 核心能力
 
@@ -10,11 +10,11 @@
 - **扫描 Downloads 或所选文件夹**：Android 11+ 在用户授予“所有文件访问”后递归扫描 `Download/`，各版本也可用系统选择器（SAF）扫描授权文件夹。首次必须枚举并检查文件；之后同时缓存命中和未命中的文件，大小和修改时间未变化时不再读内容。有些提供方不返回可靠元数据，这些文件仍会检查。
 - **直接打开任意文件**：文件选择器使用 `*/*`，所以无后缀 Chrome 存档也可以选择；打开后再做内容 sniff。
 - **正确处理 MHTML MIME**：支持 quoted-printable、base64、7bit/8bit/binary，按 MIME boundary 拆分资源。
-- **大文件读取**：独立 HTML / HTM 只用前 32 KiB 识别格式、编码和标题，正文通过离线响应流交给 WebView，不受 256 MiB 上限限制。标题不在探测范围内时显示文件名。复杂页面的渲染仍受设备内存限制。MHTML / MHT 需要在内存中拆分资源，保留 256 MiB 上限。
+- **大文件读取**：独立 HTML / HTM 只用前 32 KiB 识别格式、编码和标题，正文以流的方式交给 WebView，不受 256 MiB 上限限制。标题不在探测范围内时显示文件名。复杂页面的渲染仍受设备内存限制。MHTML / MHT 需要在内存中拆分资源，保留 256 MiB 上限。
 - **MHTML 编码**：根 HTML 的字符集优先级是 `Content-Type charset` → BOM → HTML `<meta charset>` → 严格 UTF-8；解析成 Unicode 后统一重新输出 UTF-8，并注入第一条 `<meta charset="utf-8">`。
 - **编码人工覆盖**：UTF-8、GB18030/GBK、Big5、Shift_JIS、EUC-KR、Windows-1252。
 - **完整离线资源**：HTML/CSS/图片等通过 `Content-Location` / `Content-ID` 映射给 WebView，不需要把源文件重命名成 `.mhtml`。
-- **默认安全**：应用不声明 `INTERNET` 权限；WebView 禁止 file/content 访问；JavaScript 默认关闭；未包含在存档中的 HTTP/HTTPS 请求返回离线 404；主页面的 file/content/intent/自定义协议跳转也会被拦截。
+- **联网与交互**：默认开启 JavaScript 和 DOM 存储。优先显示存档中的内容，缺失的图片、字体和脚本由 WebView 联网加载。点击未收录的网页链接可直接在系统浏览器中打开。
 - **Material 3 Expressive / Material You**：书库按 MHTML、HTML 及后缀筛选并显示数量；书库和编码设置使用分段列表；扫描慢速波浪与实时计数，在系统关闭动画时显示静态提示。Android 12+ 使用系统动态色；包含明暗主题、原生 ripple/overscroll、M3 container color roles、圆角层级、页内搜索与底部设置 sheet。采用官方 MaterialExpressiveTheme、弹性动效、变形按钮、分组文件列表、波浪进度和变形加载指示器。
 
 ## 已用真实 Chrome MHTML 验证编码
@@ -38,7 +38,7 @@ app/src/main/java/com/example/mhtmllens/
 ├── MainActivity.kt            # Compose App、文件选择、权限入口
 ├── MainViewModel.kt           # 扫描/打开状态
 ├── browser/
-│   └── ArchiveWebView.kt      # 离线 WebView、资源拦截、UTF-8 重发射
+│   └── ArchiveWebView.kt      # WebView、存档资源匹配与在线加载
 ├── mhtml/
 │   └── MhtmlParser.kt         # MIME/MHTML 与编码解析核心
 ├── model/
@@ -107,11 +107,13 @@ Android 11+ 明确禁止通过 `ACTION_OPEN_DOCUMENT_TREE` 授权整个 `Downloa
 
 ## 安全取舍
 
-离线存档属于不可信输入，所以默认关闭 JavaScript，而且不提供 `addJavascriptInterface`。如果用户手动开启脚本，外部网络请求仍由 `WebViewClient` 拦截；应用本身也没有 INTERNET 权限。这样能兼顾多数 Chrome 静态快照和本地浏览安全。
+只打开可信文件。网页脚本可以读取页面内容并向外发送数据。阅读设置可以关闭当前页面的 JavaScript，关闭后图片等资源仍可联网加载。网页自身的 CSP、跨域限制和 HTTPS 混合内容限制仍然有效。
+
+本地文档使用独立来源，MHTML 中的原始网址用于解析相对链接。WebView 禁止直接访问 `file://` 和 `content://`，不提供 `addJavascriptInterface`。只有用户点击 HTTP 或 HTTPS 链接时才会交给系统浏览器。
 
 ## Release 瘦身与签名
 
-AGP 9.3 的 `optimization { enable = true }` 开启 R8 Full Mode、代码优化与混淆、优化型资源压缩及默认 keep 规则。只保留 14 个实际使用的 Material Rounded 矢量图标（许可见 `licenses/`）；不限制语言或 ABI。WebView 的离线网络限制、存档 CSP 和默认关闭 JavaScript 的策略不变。
+AGP 9.3 的 `optimization { enable = true }` 开启 R8 Full Mode、代码优化与混淆、优化型资源压缩及默认 keep 规则。只保留 14 个实际使用的 Material Rounded 矢量图标（许可见 `licenses/`）；不限制语言或 ABI。
 
 ```bash
 gradle :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease

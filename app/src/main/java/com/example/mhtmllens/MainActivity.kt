@@ -641,24 +641,8 @@ private fun ReaderScreen(
     var matchCount by remember { mutableIntStateOf(0) }
     var showSettings by remember { mutableStateOf(false) }
     var charsetOverride by rememberSaveable(loaded.item.id) { mutableStateOf<String?>(null) }
-    var scriptsEnabled by rememberSaveable(loaded.item.id) { mutableStateOf(false) }
-    var blockedUrl by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(blockedUrl) {
-        val url = blockedUrl ?: return@LaunchedEffect
-        val uri = runCatching { Uri.parse(url) }.getOrNull()
-        val canOpenExternally = uri?.scheme.equals("http", ignoreCase = true) ||
-            uri?.scheme.equals("https", ignoreCase = true)
-        val result = snackbar.showSnackbar(
-            message = if (canOpenExternally) "这个链接不在离线存档中" else "已拦截存档中的外部协议链接",
-            actionLabel = if (canOpenExternally) "浏览器打开" else null,
-            withDismissAction = true
-        )
-        if (canOpenExternally && result == androidx.compose.material3.SnackbarResult.ActionPerformed) {
-            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-        }
-        blockedUrl = null
-    }
+    var scriptsEnabled by rememberSaveable(loaded.item.id) { mutableStateOf(true) }
+    val scope = rememberCoroutineScope()
 
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -680,7 +664,7 @@ private fun ReaderScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                sourceHost(archive.rootUrl) ?: if (loaded.item.format == ArchiveFormat.HTML) "离线 HTML" else "离线 MHTML",
+                                sourceHost(archive.rootUrl) ?: if (loaded.item.format == ArchiveFormat.HTML) "本地 HTML" else "本地 MHTML",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -749,7 +733,12 @@ private fun ReaderScreen(
                 activeMatch = if (total > 0) active + 1 else 0
                 matchCount = total
             },
-            onBlockedLink = { blockedUrl = it }
+            onOpenLink = { uri ->
+                val intent = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
+                runCatching { context.startActivity(intent) }.onFailure {
+                    scope.launch { snackbar.showSnackbar("无法打开此网页链接") }
+                }
+            }
         )
     }
 
@@ -824,9 +813,9 @@ private fun ReaderStatusBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Icon(painterResource(R.drawable.ic_material_lock), contentDescription = null, modifier = Modifier.size(16.dp))
+        Icon(painterResource(R.drawable.ic_material_language), contentDescription = null, modifier = Modifier.size(16.dp))
         Text(
-            "离线",
+            "可联网",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -875,7 +864,7 @@ private fun ReaderSettingsSheet(
         ) {
             Text("阅读设置", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "自动模式按 MIME charset → BOM → HTML meta → 严格 UTF-8 的顺序判断；打开后统一重编码为 UTF-8 再交给 WebView。",
+                "自动模式依次检查 MIME 字符集、BOM、HTML 编码声明和 UTF-8 格式。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -913,9 +902,9 @@ private fun ReaderSettingsSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("允许存档脚本", style = MaterialTheme.typography.titleMedium)
+                    Text("允许 JavaScript", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "默认关闭。显示不完整时可尝试开启；未存入文件的图片、字体、子页面或懒加载内容不能补回，外部网络请求仍会被拦截。",
+                        "默认开启，支持目录、搜索和主题切换。脚本可以读取当前网页并发送网络请求，请只打开可信文件。关闭脚本后，图片等资源仍可联网加载。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
